@@ -9,11 +9,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from deepagents import create_deep_agent
-from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
 
 from _shared.agent_catalog import agent_identity
-from _shared.grove import grove_api_key
+from _shared.llm import build_chat_model
 from _shared.evidence_copy import (
     community_quote_copy,
     hidden_gem_evidence_copy,
@@ -183,13 +182,7 @@ async def write_hidden_gem(gem_url: str, verdict: str) -> str:
 
 def build_agent():
     """Create the Deep Agents brain wired to Grove."""
-    model = ChatOpenAI(
-        model=os.environ["GROVE_MODEL"],
-        api_key=grove_api_key(),
-        base_url=os.environ["GROVE_BASE_URL"],
-        default_headers={"api-key": grove_api_key()},
-        temperature=0.7,
-    )
+    model = build_chat_model(temperature=0.7)
     return create_deep_agent(
         model=model,
         tools=[fetch_hidden_gem_candidates, write_hidden_gem],
