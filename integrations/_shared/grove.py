@@ -12,3 +12,12 @@ import os
 def grove_api_key() -> str:
     """Return the Grove subscription key with surrounding whitespace trimmed."""
     return os.environ.get("GROVE_API_KEY", "").strip()
+
+
+def grove_headers() -> dict[str, str]:
+    """Auth headers for a direct chat-completions call.
+
+    Grove (Azure APIM) reads ``api-key``; OpenAI-compatible providers such as Gemini read ``Authorization``.
+    """
+    key = grove_api_key()
+    return {"api-key": key, "Authorization": f"Bearer {key}"}

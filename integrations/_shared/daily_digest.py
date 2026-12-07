@@ -51,7 +51,7 @@ from _shared.engagement import (  # noqa: E402
     is_repo_segment,
     repo_slug,
 )
-from _shared.grove import grove_api_key  # noqa: E402
+from _shared.grove import grove_headers  # noqa: E402
 from _shared.html_text import PLAIN_TEXT_MAX_CHARS, plain_text  # noqa: E402
 from _shared.hype_score import hype_score  # noqa: E402
 from _shared.item_text import (  # noqa: E402
@@ -252,10 +252,7 @@ async def _call_grove(entries: list[dict]) -> list[dict]:
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(
             f"{os.environ['GROVE_BASE_URL']}/chat/completions",
-            headers={
-                "Content-Type": "application/json",
-                "api-key": grove_api_key(),
-            },
+            headers={"Content-Type": "application/json", **grove_headers()},
             json={
                 "model": os.environ["GROVE_MODEL"],
                 "messages": [{"role": "user", "content": prompt}],
