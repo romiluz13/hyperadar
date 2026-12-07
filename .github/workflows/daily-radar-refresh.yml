@@ -102,9 +102,9 @@ jobs:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
           PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
-          GROVE_API_KEY: ${{ secrets.GROVE_API_KEY }}
-          GROVE_BASE_URL: ${{ secrets.GROVE_BASE_URL }}
-          GROVE_MODEL: ${{ secrets.GROVE_MODEL }}
+          GROVE_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GROVE_API_KEY }}
+          GROVE_BASE_URL: ${{ secrets.LLM_BASE_URL || secrets.GROVE_BASE_URL }}
+          GROVE_MODEL: ${{ secrets.LLM_MODEL || secrets.GROVE_MODEL }}
           VOYAGE_API_KEY: ${{ secrets.VOYAGE_API_KEY }}
         run: |
           for name in \
@@ -153,9 +153,9 @@ jobs:
           MONGODB_DB: hyperadar
           PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
           PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
-          GROVE_API_KEY: ${{ secrets.GROVE_API_KEY }}
-          GROVE_BASE_URL: ${{ secrets.GROVE_BASE_URL }}
-          GROVE_MODEL: ${{ secrets.GROVE_MODEL }}
+          GROVE_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GROVE_API_KEY }}
+          GROVE_BASE_URL: ${{ secrets.LLM_BASE_URL || secrets.GROVE_BASE_URL }}
+          GROVE_MODEL: ${{ secrets.LLM_MODEL || secrets.GROVE_MODEL }}
           MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.HYPERADAR_GITHUB_TOKEN || github.token }}
           ROMBOT_COMMUNITY_ASK_TOKEN: ${{ secrets.ROMBOT_COMMUNITY_ASK_TOKEN }}
@@ -188,9 +188,9 @@ jobs:
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_DB: hyperadar
-          GROVE_API_KEY: ${{ secrets.GROVE_API_KEY }}
-          GROVE_BASE_URL: ${{ secrets.GROVE_BASE_URL }}
-          GROVE_MODEL: ${{ secrets.GROVE_MODEL }}
+          GROVE_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GROVE_API_KEY }}
+          GROVE_BASE_URL: ${{ secrets.LLM_BASE_URL || secrets.GROVE_BASE_URL }}
+          GROVE_MODEL: ${{ secrets.LLM_MODEL || secrets.GROVE_MODEL }}
           GITHUB_TOKEN: ${{ secrets.HYPERADAR_GITHUB_TOKEN || github.token }}
           PYTHONPATH: ${{ github.workspace }}/integrations
         run: |

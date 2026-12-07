@@ -215,6 +215,7 @@ class TestCallGrove:
                 assert "/chat/completions" in url
                 headers = kwargs.get("headers", {})
                 assert "api-key" in headers
+                assert headers.get("Authorization") == "Bearer test-key"
                 body = kwargs.get("json", {})
                 assert "model" in body
                 assert "messages" in body

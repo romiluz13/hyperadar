@@ -15,7 +15,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from _shared.agent_catalog import AGENT_CATALOG  # noqa: E402
-from _shared.grove import grove_api_key  # noqa: E402
+from _shared.grove import grove_headers  # noqa: E402
 
 SOURCE_AGENT_HANDLES = [
     agent["handle"] for agent in AGENT_CATALOG if agent["source_type"] != "aggregator"
@@ -99,10 +99,7 @@ async def label_cluster(cluster: list[dict]) -> str:
         async with httpx.AsyncClient(timeout=30) as client:
             r = await client.post(
                 f"{os.environ['GROVE_BASE_URL']}/chat/completions",
-                headers={
-                    "Content-Type": "application/json",
-                    "api-key": grove_api_key(),
-                },
+                headers={"Content-Type": "application/json", **grove_headers()},
                 json={
                     "model": os.environ["GROVE_MODEL"],
                     "messages": [{"role": "user", "content": prompt}],
