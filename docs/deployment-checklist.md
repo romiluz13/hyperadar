@@ -29,7 +29,7 @@
       `scripts/setup_port_workflows.py` using the real GitHub installation ID.
 - [ ] Configure GitHub Actions secrets: `MONGODB_URI`, `PORT_CLIENT_ID`,
       `PORT_CLIENT_SECRET`, `GROVE_API_KEY`, `GROVE_BASE_URL`, and `GROVE_MODEL`.
-      Optional `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` override the `GROVE_*` trio when set (any
+      Optional `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` override the `GROVE_*` trio: set all three or none (any
       OpenAI-compatible provider; Gemini: `https://generativelanguage.googleapis.com/v1beta/openai`).
       Delete them to return to Grove.
 - [ ] Configure the agent-specific GitHub Actions secrets: `MONID_API_KEY`
