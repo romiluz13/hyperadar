@@ -51,7 +51,7 @@ export type SourceHealth = {
 export type DailyDigest = {
 	date: string | null;
 	items: DailyDigestItem[];
-	/** The digest had fewer than 2 items past their floors and was topped up. */
+	/** The digest had fewer than 2 items past their floors; nothing tops it up. */
 	belowFloor: boolean;
 	generatedAt: string | null;
 	sourceHealth: SourceHealth[];

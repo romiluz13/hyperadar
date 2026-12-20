@@ -1,18 +1,23 @@
-"""@github-radar: today's trending AI and dev-tools repos, picked by plain code.
+"""@github-radar: today's breaking-out AI and dev-tools repos, picked by plain code.
 
-One run reads the trending pages (or REST search when they fail), looks each
-repo up, keeps the AI/dev-tools ones, reads their star history, drops likely
-farmed ones, orders the rest by hype score and writes a post for each one
-outside the republish cooldown, up to ``MAX_POSTS_PER_RUN``. No LLM picks a
+One run reads the trending pages and runs the repository searches, looks each
+repo up, reads the star history of the fastest, keeps the AI/dev-tools ones
+that are rising, drops likely farmed ones, orders the rest by hype score and
+writes a post for each one outside the republish cooldown, up to ``MAX_POSTS_PER_RUN``. No LLM picks a
 repo or sets a verdict (ADR 0007).
 """
 
+import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
 from _shared import mongo
+from _shared.daily_digest import (
+    DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK,
+    _recently_featured_urls,
+)
 from _shared.agent_catalog import agent_identity
 from _shared.engagement import (
     _ENGAGEMENT_WINDOW_DAYS,
@@ -21,11 +26,23 @@ from _shared.engagement import (
 )
 from _shared.hype_score import HYPE_NEW_REPO_AGE, hype_score
 from _shared.momentum import _REPUBLISH_COOLDOWN_DAYS
-from _shared.star_history import check_trending_agreement, fetch_stars_this_week_batch
+from _shared.star_history import (
+    StarsThisWeek,
+    check_trending_agreement,
+    fetch_stars_this_week_batch,
+)
 from _shared.write_post import write_post
 import scope
 from farm_check import farm_reason
-from github_source import Repo, enrich, readme_excerpt, search_fallback
+from github_source import (
+    SEARCH_COUNT,
+    EnrichmentFailed,
+    Repo,
+    core_requests_remaining,
+    enrich,
+    readme_excerpt,
+    search_repos,
+)
 from trending_source import (
     TrendingUnavailable,
     fetch_trending,
@@ -44,6 +61,13 @@ HYPE_TO_POST_SCORE = 25
 # The digest shows 3 repos; every post costs an embedding, a Port sync and
 # Atlas Free storage, and an uncapped run once wrote 51.
 MAX_POSTS_PER_RUN = 10
+# Star-history lookups for repos trending does not list. The Actions token allows
+# about 1,000 requests an hour, so a larger repository token is needed for more.
+_HISTORY_BUDGET = 250
+_LARGE_HISTORY_BUDGET = 700
+_LARGE_BUDGET_MIN_REMAINING = 4_000
+# At the large budget, one README at a time would not fit the run's time limit.
+_README_CONCURRENCY = 8
 
 
 @dataclass(frozen=True)
@@ -80,6 +104,18 @@ async def _in_scope(client: httpx.AsyncClient, repo: Repo) -> bool:
     return reason is None
 
 
+async def _keep_in_scope(client: httpx.AsyncClient, repos: list[Repo]) -> list[Repo]:
+    """The in-scope repos, in the order given."""
+    limit = asyncio.Semaphore(_README_CONCURRENCY)
+
+    async def judge(repo: Repo) -> bool:
+        async with limit:
+            return await _in_scope(client, repo)
+
+    verdicts = await asyncio.gather(*map(judge, repos))
+    return [repo for repo, kept in zip(repos, verdicts) if kept]
+
+
 async def _hn_points_by_day(
     client: httpx.AsyncClient, slug: str, now: datetime
 ) -> dict[date, int]:
@@ -112,24 +148,73 @@ async def _hn_points_by_day(
     return points
 
 
-async def _score(
+async def _history_budget(client: httpx.AsyncClient) -> int:
+    remaining = await core_requests_remaining(client)
+    budget = (
+        _LARGE_HISTORY_BUDGET
+        if remaining is not None and remaining >= _LARGE_BUDGET_MIN_REMAINING
+        else _HISTORY_BUDGET
+    )
+    _log(f"star-history budget: {budget}")
+    return budget
+
+
+def _shortlist(
+    repos: list[Repo], trending: set[str], now: datetime, budget: int
+) -> list[Repo]:
+    """Every trending repo, then the fastest others by stars over age.
+
+    At most ``budget`` others.
+    """
+    others = sorted(
+        (repo for repo in repos if repo.slug.lower() not in trending),
+        key=lambda r: (-r.stars / ((now - r.created_at).days + 1), r.slug.lower()),
+    )
+    if len(others) > budget:
+        _log(
+            f"{len(others) - budget} candidate(s) beyond the "
+            f"{budget} star-history budget"
+        )
+    return [r for r in repos if r.slug.lower() in trending] + others[:budget]
+
+
+async def _week_stars(
     client: httpx.AsyncClient,
     repos: list[Repo],
     printed_weekly: dict[str, int],
     now: datetime,
-) -> list[ScoredRepo]:
-    weeks, _failures = await fetch_stars_this_week_batch(
+) -> dict[str, StarsThisWeek]:
+    """Star history of the repos at or over the digest's weekly floor."""
+    weeks, failures = await fetch_stars_this_week_batch(
         [repo.slug for repo in repos], now=now, client=client
     )
+    for slug, reason in failures.items():
+        _log(f"excluded {slug}: star history failed: {reason}")
+    for slug, week in weeks.items():
+        if slug in printed_weekly:
+            check_trending_agreement(slug, printed_weekly[slug], week["starsThisWeek"])
+    rising = {
+        slug: week
+        for slug, week in weeks.items()
+        if week["starsThisWeek"] >= DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK
+    }
+    if len(rising) < len(weeks):
+        _log(
+            f"dropped {len(weeks) - len(rising)} repo(s) under "
+            f"{DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK} stars this week"
+        )
+    return rising
+
+
+async def _score(
+    client: httpx.AsyncClient,
+    repos: list[Repo],
+    weeks: dict[str, StarsThisWeek],
+    now: datetime,
+) -> list[ScoredRepo]:
     scored: list[ScoredRepo] = []
     for repo in repos:
-        week = weeks.get(repo.slug)
-        if week is None:
-            continue
-        if repo.slug in printed_weekly:
-            check_trending_agreement(
-                repo.slug, printed_weekly[repo.slug], week["starsThisWeek"]
-            )
+        week = weeks[repo.slug]
         hn_by_day = await _hn_points_by_day(client, repo.slug, now)
         farmed = farm_reason(
             forks=repo.forks,
@@ -207,36 +292,74 @@ async def publish(item: ScoredRepo, now: datetime) -> str:
     )
 
 
+async def _discover(
+    client: httpx.AsyncClient, db, now: datetime
+) -> tuple[list[Repo], dict[str, int], set[str]]:
+    """(repos, printed weekly stars, trending slugs in lowercase).
+
+    Read from the trending pages and the searches.
+
+    A route that fails leaves the others. Every route failing raises.
+    """
+    try:
+        rows = await fetch_trending()
+    except TrendingUnavailable as e:
+        _log(f"trending unavailable, using search only: {e}")
+        rows = []
+    if rows:
+        await write_trending_snapshots(db, rows, now)
+    searched, failed = await search_repos(client, now)
+    if not rows and failed == SEARCH_COUNT:
+        raise RuntimeError("every discovery route failed")
+    repos = {repo.slug.lower(): repo for repo in searched}
+    missing = {
+        row.slug.lower(): row.slug for row in rows if row.slug.lower() not in repos
+    }
+    trending = {row.slug.lower() for row in rows}
+    try:
+        for repo in await enrich(client, list(missing.values())):
+            # A renamed repo answers under a slug the page did not print.
+            trending.add(repo.slug.lower())
+            repos.setdefault(repo.slug.lower(), repo)
+    except EnrichmentFailed as e:
+        if not repos:
+            raise
+        _log(f"trending repos skipped: {e}")
+    _log(f"discovered trending={len({r.slug.lower() for r in rows})} search={len(searched)}")
+    printed = {row.slug: row.window_stars for row in rows if row.window == "weekly"}
+    return list(repos.values()), printed, trending
+
+
 async def scan(db, now: datetime | None = None) -> int:
     """Run today's selection and write its posts. Returns the repos considered.
 
-    Trending failing its loud-failure rule switches discovery to REST search
-    (ADR 0007). A repo posted by any agent inside the republish cooldown is
-    skipped, and at most ``MAX_POSTS_PER_RUN`` of the rest, highest hype first,
-    are written. Writes ``trending_snapshots`` and posts, never ``signals``
-    snapshot rows, which hidden-gems alone needs.
+    Discovery is the trending pages plus the repository searches (ADR 0009).
+    A repo in a recent digest, or posted by any agent inside the cooldown,
+    is skipped, and at most ``MAX_POSTS_PER_RUN`` of the rest, highest hype
+    first, are written. Writes ``trending_snapshots`` and posts, never
+    ``signals`` snapshot rows, which hidden-gems alone needs.
     """
     now = now or datetime.now(timezone.utc)
     async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-        try:
-            rows = await fetch_trending()
-        except TrendingUnavailable as e:
-            _log(f"trending unavailable, falling back to REST search: {e}")
-            repos = await search_fallback(client, now)
-            printed_weekly: dict[str, int] = {}
-        else:
-            await write_trending_snapshots(db, rows, now)
-            repos = await enrich(client, list(dict.fromkeys(row.slug for row in rows)))
-            printed_weekly = {
-                row.slug: row.window_stars for row in rows if row.window == "weekly"
-            }
-        kept = [repo for repo in repos if await _in_scope(client, repo)]
-        scored = await _score(client, kept, printed_weekly, now)
+        budget = await _history_budget(client)
+        repos, printed_weekly, trending = await _discover(client, db, now)
+        shortlist = _shortlist(repos, trending, now, budget)
+        weeks = await _week_stars(client, shortlist, printed_weekly, now)
+        rising = [r for r in shortlist if r.slug in weeks]
+        kept = await _keep_in_scope(client, rising)
+        scored = await _score(client, kept, weeks, now)
 
+    # Unreadable memory skips nothing here; the digest refuses to run without it.
+    memory = await _recently_featured_urls(db, now)
+    if memory is None:
+        _log("digest memory unreadable: no featured repo is skipped")
+    featured = {url.lower() for url in memory or set()}
     published = 0
-    for item in sorted(scored, key=lambda s: s.hype, reverse=True):
-        if published == MAX_POSTS_PER_RUN:
-            break
+    over_cap: list[str] = []
+    for item in sorted(scored, key=lambda s: (-s.hype, s.repo.slug.lower())):
+        if item.repo.url.lower() in featured:
+            _log(f"skipped {item.repo.slug}: in a digest of the last 30 days")
+            continue
         days = await mongo.get_last_published_days(db, item.repo.url)
         if days < _REPUBLISH_COOLDOWN_DAYS:
             _log(
@@ -244,8 +367,13 @@ async def scan(db, now: datetime | None = None) -> int:
                 f"{_REPUBLISH_COOLDOWN_DAYS}-day republish cooldown"
             )
             continue
+        if published == MAX_POSTS_PER_RUN:
+            over_cap.append(item.repo.slug)
+            continue
         await publish(item, now)
         published += 1
+    if over_cap:
+        _log(f"over the {MAX_POSTS_PER_RUN}-post cap: {', '.join(over_cap)}")
     _log(
         f"considered={len(repos)} in_scope={len(kept)} scored={len(scored)} "
         f"published={published}"

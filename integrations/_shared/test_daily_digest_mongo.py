@@ -156,3 +156,44 @@ async def test_the_items_carry_the_stat_fields_and_today_s_trending_rank(
         assert result["whatRejections"] == 1
     finally:
         _cleanup(db)
+
+
+def _aged(post: dict, days: int) -> dict:
+    post["postedAt"] = NOW - timedelta(days=days)
+    return post
+
+
+async def test_an_unfeatured_repo_competes_again_with_fresh_numbers(db, monkeypatch):
+    _seed(db, monkeypatch)
+    db.posts.delete_many({"testTag": TAG, "project.url": REPO_URL})
+    signal = {"source": "github", "metric": "github_stars", "value": 100, "delta": 90}
+    waiting = _aged(_post("@github-radar", "repo", REPO_URL, signal), 3)
+    waiting["body"] = "90 GitHub stars in the last 7 days"
+    hidden = _aged(
+        _post("@github-radar", "repo", REPO_URL + "-pending", signal), 3
+    )
+    hidden["portSyncStatus"] = "pending"
+    stale = _aged(_post("@github-radar", "repo", REPO_URL + "-old", signal), 8)
+    old_thread = _aged(
+        _post(
+            "@reddit-pulse",
+            "thread",
+            THREAD_URL + "-old",
+            {"source": "reddit", "metric": "upvotes", "value": 5000, "delta": 90},
+            bodyText=THREAD_BODY,
+            contentHref="",
+        ),
+        3,
+    )
+    db.posts.insert_many([waiting, hidden, stale, old_thread])
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["url"] for item in result["items"]] == [REPO_URL, THREAD_URL]
+        repo = result["items"][0]
+        assert repo["starsThisWeek"] == repo["signalDelta"] == 280
+        assert repo["blurb"] == (
+            "280 GitHub stars in the last 7 days (30 on the latest full day)."
+        )
+    finally:
+        _cleanup(db)

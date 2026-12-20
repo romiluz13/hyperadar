@@ -42,7 +42,7 @@ _WINDOWS = {"today": "daily", "this week": "weekly"}
 
 
 class TrendingUnavailable(Exception):
-    """No trending rows this run; discovery falls back to REST search."""
+    """No trending rows this run; discovery runs on the searches alone."""
 
 
 class TrendingMarkupChanged(TrendingUnavailable):

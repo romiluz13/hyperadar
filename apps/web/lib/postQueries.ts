@@ -1,5 +1,7 @@
 import type { Document } from "mongodb";
 
+import { PUBLIC_POST_FILTER } from "./publication.ts";
+
 export const FEED_POST_PROJECTION = {
 	_id: 1,
 	agentHandle: 1,
@@ -45,6 +47,20 @@ export function distinctProjectPostsPipeline(
 	];
 }
 
+/** One post per project, best first; ties fall to the newer post, then the URL. */
+function bestPostPerProject(limit: number): Document[] {
+	const order = { rankScore: -1, postedAt: -1, "project.url": 1 };
+	return [
+		{ $sort: { ...order, _id: 1 } },
+		{ $project: FEED_POST_PROJECTION },
+		{ $group: { _id: "$project.url", post: { $first: "$$ROOT" } } },
+		{ $replaceRoot: { newRoot: "$post" } },
+		// $group order is undefined, so sort again.
+		{ $sort: order },
+		{ $limit: limit },
+	];
+}
+
 /**
  * Vector search pipeline — runs against the `projects` collection.
  *
@@ -75,7 +91,7 @@ export function vectorSearchProjectsPipeline(
 				localField: "url",
 				foreignField: "project.url",
 				pipeline: [
-					{ $match: { portSyncStatus: "synced" } },
+					{ $match: PUBLIC_POST_FILTER },
 					{ $sort: { rankScore: -1 } },
 					{ $limit: 1 },
 					{ $project: FEED_POST_PROJECTION },
@@ -125,14 +141,8 @@ export function textSearchPostsPipeline(
 		},
 		// Exact MQL $match after $search — the Atlas Search text operator does
 		// token-based matching, so "not_synced" would also match "synced".
-		{ $match: { portSyncStatus: "synced" } },
-		{ $sort: { rankScore: -1, postedAt: -1 } },
-		{ $project: FEED_POST_PROJECTION },
-		{ $group: { _id: "$project.url", post: { $first: "$$ROOT" } } },
-		{ $replaceRoot: { newRoot: "$post" } },
-		// Sort by rankScore descending after dedup — $group order is undefined.
-		{ $sort: { rankScore: -1, postedAt: -1 } },
-		{ $limit: limit },
+		{ $match: PUBLIC_POST_FILTER },
+		...bestPostPerProject(limit),
 	];
 }
 
@@ -220,13 +230,77 @@ export function textOnlySearchPipeline(
 		},
 		// Exact MQL $match after $search — the Atlas Search text operator does
 		// token-based matching, so "not_synced" would also match "synced".
-		{ $match: { portSyncStatus: "synced" } },
-		{ $sort: { rankScore: -1, postedAt: -1 } },
-		{ $project: FEED_POST_PROJECTION },
-		{ $group: { _id: "$project.url", post: { $first: "$$ROOT" } } },
-		{ $replaceRoot: { newRoot: "$post" } },
-		// Sort by rankScore descending after dedup — $group order is undefined.
-		{ $sort: { rankScore: -1, postedAt: -1 } },
-		{ $limit: limit },
+		{ $match: PUBLIC_POST_FILTER },
+		...bestPostPerProject(limit),
 	];
+}
+
+const REPO_QUERY = /^(?:[\w.-]+\/)?[\w.-]+$/;
+
+/**
+ * Public posts for the repo a query names: `owner/repo`, a bare repo name or a
+ * github.com URL. Null when the query is not shaped like one.
+ */
+export function exactRepoPostsPipeline(
+	queryText: string,
+	limit: number,
+): Document[] | null {
+	const name = queryText
+		.trim()
+		.replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, "")
+		.replace(/\/+$/, "")
+		.replace(/\.git$/i, "");
+	if (!REPO_QUERY.test(name)) return null;
+	const escaped = name.replace(/\./g, "\\.");
+	const owner = name.includes("/") ? "" : "[^/]+/";
+	return [
+		{
+			$match: {
+				...PUBLIC_POST_FILTER,
+				"project.url": {
+					$regex: `^https://github\\.com/${owner}${escaped}/?$`,
+					$options: "i",
+				},
+			},
+		},
+		...bestPostPerProject(limit),
+	];
+}
+
+/** Exact matches lead; the ranked results follow without repeating them. */
+export function exactResultsFirst<T extends { project: { url: string } }>(
+	exact: T[],
+	ranked: T[],
+	limit: number,
+): T[] {
+	const lead = new Set(exact.map((post) => post.project.url));
+	return [
+		...exact,
+		...ranked.filter((post) => !lead.has(post.project.url)),
+	].slice(0, limit);
+}
+
+/**
+ * Exact and ranked results together. One failing leaves the other; a failure
+ * with nothing else to show is thrown, so an outage never reads as no match.
+ */
+export async function settleSearch<T extends { project: { url: string } }>(
+	exact: Promise<T[]>,
+	ranked: Promise<T[]>,
+	limit: number,
+): Promise<T[]> {
+	const [exactResult, rankedResult] = await Promise.allSettled([exact, ranked]);
+	const lead = exactResult.status === "fulfilled" ? exactResult.value : [];
+	const rest = rankedResult.status === "fulfilled" ? rankedResult.value : [];
+	for (const result of [exactResult, rankedResult]) {
+		if (result.status === "rejected") {
+			console.warn("[search] one search failed", result.reason);
+		}
+	}
+	const results = exactResultsFirst(lead, rest, limit);
+	if (results.length === 0) {
+		if (rankedResult.status === "rejected") throw rankedResult.reason;
+		if (exactResult.status === "rejected") throw exactResult.reason;
+	}
+	return results;
 }

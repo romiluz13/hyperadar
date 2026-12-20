@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from _shared.scope_keywords import marked_sexual
 from _shared.star_history import backfill_star_history
 
 _github_token = os.environ.get("GITHUB_TOKEN", "")
@@ -33,11 +34,13 @@ _headers = (
 _DISCOVERY_BANDS = [
     ("10..500", 90, "updated", "desc"),  # legacy band: recently updated
     ("10..100", 30, "updated", "desc"),  # very fresh, tiny repos
-    ("100..500", 30, "stars", "desc"),  # fresh mid-star repos
+    ("100..2000", 30, "stars", "desc"),  # fresh repos up to the gem ceiling
     ("10..500", 90, "stars", "asc"),  # least-starred first
 ]
 _MAX_RESULTS = 100
 _TOPICS = ["ai", "llm", "agent"]
+# An equal share each, so a full first topic cannot starve the others.
+_PER_TOPIC = _MAX_RESULTS // len(_TOPICS)
 
 
 def _band_for_date(now: datetime) -> tuple:
@@ -56,15 +59,13 @@ async def _search_candidates(client: httpx.AsyncClient) -> list[dict]:
     since = (now - timedelta(days=created_days)).strftime("%Y-%m-%d")
     all_candidates: list[dict] = []
     for topic in _TOPICS:
-        if len(all_candidates) >= _MAX_RESULTS:
-            break
         params = {
             "q": (
                 f"created:>{since} stars:{star_range} topic:{topic} sort:{sort}"
             ),
             "sort": sort,
             "order": order,
-            "per_page": min(_MAX_RESULTS - len(all_candidates), 100),
+            "per_page": _PER_TOPIC,
         }
         try:
             r = await client.get(
@@ -78,6 +79,9 @@ async def _search_candidates(client: httpx.AsyncClient) -> list[dict]:
             logging.warning("GitHub search failed for topic '%s': %s", topic, e)
             continue
         for it in items:
+            # Breakout posts carry no About or topics, so they are judged here.
+            if marked_sexual(it.get("name"), it.get("description"), it.get("topics")):
+                continue
             all_candidates.append(
                 {
                     "url": it["html_url"],
@@ -85,8 +89,6 @@ async def _search_candidates(client: httpx.AsyncClient) -> list[dict]:
                     "github_forks": it.get("forks_count", 0),
                 }
             )
-            if len(all_candidates) >= _MAX_RESULTS:
-                break
 
     seen: set[str] = set()
     unique: list[dict] = []

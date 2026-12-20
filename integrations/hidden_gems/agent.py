@@ -26,6 +26,7 @@ from source import (
     fetch_breakout_candidates,
     fetch_hn_candidates,
     keep_hidden_show_hn,
+    keep_safe_breakouts,
     select_hidden_gems,
 )
 
@@ -60,7 +61,7 @@ async def fetch_hidden_gem_candidates() -> str:
     db = _get_db()
     breakout = await fetch_breakout_candidates(db)
     hn = await keep_hidden_show_hn(db, await fetch_hn_candidates(max_results=SHOW_HN_POOL))
-    candidates = select_hidden_gems(breakout, hn)
+    candidates = await keep_safe_breakouts(select_hidden_gems(breakout, hn))
     if not candidates:
         return "No hidden gems found today."
     _CANDIDATE_CACHE.clear()

@@ -207,3 +207,68 @@ async def test_track_daily_snapshots_backfills_cold_start_repo(db, monkeypatch):
         ]
     finally:
         db.signals.delete_many({"projectId": candidate["url"]})
+
+
+async def test_a_full_first_topic_does_not_starve_the_others():
+    from hidden_gems import tracker
+
+    class _Response:
+        def __init__(self, items):
+            self.items = items
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"items": self.items}
+
+    class _FullClient:
+        async def get(self, _url, params, **_kwargs):
+            topic = params["q"].split("topic:")[1].split()[0]
+            return _Response(
+                [
+                    {"html_url": f"https://github.com/{topic}/{i}"}
+                    for i in range(params["per_page"])
+                ]
+            )
+
+    found = await tracker._search_candidates(_FullClient())
+
+    owners = [c["url"].split("/")[-2] for c in found]
+    assert {o: owners.count(o) for o in set(owners)} == {"ai": 33, "llm": 33, "agent": 33}
+
+
+def test_one_band_reaches_the_gem_star_ceiling():
+    from hidden_gems import source, tracker
+
+    highest = max(int(b[0].split("..")[1]) for b in tracker._DISCOVERY_BANDS)
+    assert highest == source.HIDDEN_GEM_MAX_STARS == 2000
+
+
+async def test_the_search_skips_a_repo_marked_as_sexual_content():
+    from hidden_gems.tracker import _search_candidates
+
+    def item(name, about):
+        return {
+            "name": name,
+            "html_url": f"https://github.com/acme/{name}",
+            "description": about,
+            "topics": ["ai"],
+            "stargazers_count": 40,
+            "forks_count": 4,
+        }
+
+    class _Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"items": [item("explicit", "AI porn maker"), item("fine", "A CLI")]}
+
+    class _Client:
+        async def get(self, *_args, **_kwargs):
+            return _Response()
+
+    found = await _search_candidates(_Client())
+
+    assert [c["url"] for c in found] == ["https://github.com/acme/fine"]

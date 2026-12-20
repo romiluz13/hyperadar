@@ -65,7 +65,7 @@ def test_a_readme_keyword_keeps_a_repo_whose_about_line_says_nothing():
     assert scope.drop_reason(slug, description, []) == scope.OFF_SCOPE
     assert (
         scope.drop_reason(
-            slug, description, [], readme="AFFiNE AI writes, draws and plans."
+            slug, description, [], readme="AFFiNE AI writes, draws and plans with agents."
         )
         is None
     )
@@ -114,3 +114,66 @@ def test_lists_and_courses_are_dropped_even_when_they_are_about_ai(
 
     assert reason is not None and reason != scope.OFF_SCOPE
     assert word in reason
+
+
+def test_a_licence_scanner_is_not_mistaken_for_a_licence_text():
+    assert scope.drop_reason("acme/scan", "AI license scanner for developers", []) is None
+
+
+def test_an_about_line_that_is_a_licence_title_is_dropped():
+    about = "MIT + NO CLAUDE License (MITNC-1.0): terms for everyone except Anthropic"
+    assert scope.drop_reason("acme/nc", about, []).startswith("licence")
+
+
+@pytest.mark.parametrize(
+    "readme, kept",
+    [
+        ("A fast file manager. Sizes are shown in ml.", False),
+        ("An ml model that runs inference on your laptop.", True),
+        ("Works with Claude. Copy CLAUDE.md, then restart claude.", False),
+        ("Dev tools for everyone: devtools that stay out of the way.", False),
+    ],
+)
+def test_a_readme_needs_two_distinct_keywords(readme, kept):
+    reason = scope.drop_reason("acme/thing", "A thing", [], readme=readme)
+
+    assert reason == (None if kept else scope.OFF_SCOPE)
+
+
+def test_deepseek_in_the_topics_is_in_scope():
+    assert scope.drop_reason("acme/desktop", "A desktop app", ["deepseek"]) is None
+
+
+def test_a_repo_marked_as_sexual_content_is_dropped():
+    reason = scope.drop_reason("acme/ai-studio", "AI NSFW generator", ["ai"])
+
+    assert reason == "sexual content"
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Visual Studio Code, rebuilt in Rust",
+        "A theme for VSCode",
+        "Snippets for VS Code",
+        "A vs-code extension",
+    ],
+)
+def test_an_about_line_naming_the_editor_is_in_scope(description):
+    assert scope.drop_reason("rokartur/rscode", description, []) is None
+
+
+def test_a_file_manager_is_still_off_scope():
+    reason = scope.drop_reason(
+        "example/files", "A fast file manager for your desktop.", []
+    )
+
+    assert reason == scope.OFF_SCOPE
+
+
+def test_two_spellings_of_the_editor_in_a_readme_count_once():
+    readme = "Open the folder in Visual Studio Code (VS Code, or vscode)."
+
+    assert scope.drop_reason("example/dotfiles", "My files.", [], readme) == (
+        scope.OFF_SCOPE
+    )

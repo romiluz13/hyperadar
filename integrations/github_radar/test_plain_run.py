@@ -5,6 +5,7 @@ history and HN are faked per repo; every repo not named below answers with an
 empty About line and no README, so the scope filter drops it.
 """
 
+import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,8 @@ _NOW = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
 # Sunday 2026-11-22 00:00 UTC: the week holding _NOW.
 _THIS_WEEK = 1_795_305_600
 _DAY = 86_400
+# Held before the site fixture makes asyncio.sleep return without yielding.
+_REAL_SLEEP = asyncio.sleep
 _FIXTURES = Path(__file__).parent / "testdata" / "trending"
 _PAGES = {
     "https://github.com/trending?since=daily": "trending-daily.html",
@@ -31,6 +34,15 @@ _PAGES = {
 _FIXTURE_SLUGS = 59
 _FIXTURE_ROWS = 16 + 15 + 24 + 17
 _SEARCH_URL = "https://api.github.com/search/repositories"
+# Ages 14-30, 31-60, 61-90, 91-180 and 181-365 days before _NOW, counted by hand.
+_AGE_WINDOWS = (
+    "2026-10-27..2026-11-12",
+    "2026-09-27..2026-10-26",
+    "2026-08-28..2026-09-26",
+    "2026-05-30..2026-08-27",
+    "2025-11-26..2026-05-29",
+)
+_AGE_KEYS = [f"created:{window}" for window in _AGE_WINDOWS]
 
 
 def _history(days: list[int]) -> list[dict]:
@@ -88,14 +100,29 @@ class _Site:
         self.hn: dict[str, list[dict]] = {}
         self.search: dict[str, list[dict]] = {}
         self.searches: list[dict] = []
+        self.failing_searches: set[str] = set()
+        self.looked_up: list[str] = []
+        self.requested: list[str] = []
+        self.rate_limit: _Response | Exception = _Response(404, {})
 
     def answer(self, url, params):
+        self.requested.append(f"{url} {params.get('query', '')}")
         if url in self.pages:
             page = self.pages[url]
             return _Response(page) if isinstance(page, int) else _Response(text=page)
+        if url == "https://api.github.com/rate_limit":
+            if isinstance(self.rate_limit, Exception):
+                raise self.rate_limit
+            return self.rate_limit
         if url == _SEARCH_URL:
             self.searches.append(params)
-            topic = params["q"].split()[0].removeprefix("topic:")
+            first = params["q"].split()[0]
+            if "topic:" in first:
+                topic = first.removeprefix("topic:")
+            else:
+                topic = "fresh" if first.startswith("created:>") else first
+            if topic in self.failing_searches:
+                return _Response(422, {"message": "boom"})
             return _Response(payload={"items": self.search.get(topic, [])})
         if url.startswith("https://hn.algolia.com/"):
             slug = params["query"].strip('"')
@@ -103,7 +130,8 @@ class _Site:
         slug, _, rest = url.removeprefix("https://api.github.com/repos/").partition("/")
         slug = f"{slug}/{rest.split('/')[0]}"
         if url.endswith("/stargazers/history"):
-            return _Response(payload=self.histories[slug])
+            self.looked_up.append(slug)
+            return _Response(payload=self.histories.get(slug, _history([0] * 7)))
         if url.endswith("/readme"):
             if slug not in self.readmes:
                 return _Response(404, {"message": "Not Found"})
@@ -138,11 +166,26 @@ class _Collection:
         return {"postedAt": datetime.now(timezone.utc) - timedelta(days=days_ago)}
 
 
+class _Digests:
+    def __init__(self, featured):
+        self.featured = featured
+
+    def find(self, *_args, **_kwargs):
+        docs = [{"servedUrls": self.featured}]
+
+        class _Cursor:
+            async def to_list(self, _length):
+                return docs
+
+        return _Cursor()
+
+
 class _Db:
     """Only the collections @github-radar may touch exist; reading any other raises."""
 
-    def __init__(self, posted=None):
+    def __init__(self, posted=None, featured=()):
         self._collections = {
+            "digests": _Digests(list(featured)),
             "trending_snapshots": _Collection(),
             "posts": _Collection(posted),
         }
@@ -270,6 +313,7 @@ def _trending_day(site):
             "obra/superpowers": _history([853, 857, 860, 850, 860, 860, 860]),
             "cursor/plugins": _history([268, 250, 250, 250, 250, 250, 232]),
             "mvanhorn/last30days-skill": _history([5000, 50, 50, 50, 50, 50, 50]),
+            "nginx/nginx": _history([100] * 7),
         }
     )
     # A 300-point story lifts superpowers past firecrawl.
@@ -301,8 +345,8 @@ async def test_a_run_writes_qualifying_trending_repos_in_hype_order(
     assert considered == _FIXTURE_SLUGS
     assert {post["handle"] for post in written} == {"@github-radar"}
     first = written[0]
-    # Hype 3.189 (9,000 this week on a 15,333 base, 1,600 yesterday, 25 days old) × 25.
-    assert first["rank_score"] == first["project"]["momentumScore"] == 80
+    # Hype 3.403 (9,000 this week on a 15,333 base, 1,600 yesterday, 25 days old) × 25.
+    assert first["rank_score"] == first["project"]["momentumScore"] == 85
     assert first["verdict"] == "emerging"
     assert [post["verdict"] for post in written[1:]] == ["hype looks real"] * 2
     assert first["signal"]["delta"] == 9_000
@@ -336,7 +380,7 @@ async def test_a_run_writes_no_signals_snapshot_rows(site, written):
 
     await agent.scan(db, now=_NOW)
 
-    assert db.touched == {"trending_snapshots", "posts"}
+    assert db.touched == {"trending_snapshots", "posts", "digests"}
     assert len(db.trending_snapshots.inserted) == _FIXTURE_ROWS
 
 
@@ -366,8 +410,12 @@ async def test_when_trending_fails_rest_search_supplies_candidates_scored_the_sa
     considered = await agent.scan(db, now=_NOW)
 
     assert [s["q"] for s in site.searches] == [
-        f"topic:{topic} created:>2026-08-28 stars:>100"
-        for topic in ("ai", "llm", "agent")
+        "created:>2026-11-12 stars:>100",
+        *(
+            f"topic:{topic} created:>2026-08-28 stars:>100"
+            for topic in ("ai", "llm", "agent")
+        ),
+        *(f"created:{window} stars:>100" for window in _AGE_WINDOWS),
     ]
     assert {s["sort"] for s in site.searches} == {"stars"}
     assert considered == 2
@@ -375,8 +423,8 @@ async def test_when_trending_fails_rest_search_supplies_candidates_scored_the_sa
         "https://github.com/acme/young-agent",
         "https://github.com/acme/older-llm",
     ]
-    # Hype 2.4735 (1,000 this week on a 100 floor base, 100 yesterday, 56 days old) × 25.
-    assert written[0]["rank_score"] == 62
+    # Hype 2.530 (1,000 this week on a 100 floor base, 100 yesterday, 56 days old) × 25.
+    assert written[0]["rank_score"] == 63
     assert written[0]["verdict"] == "emerging"
     assert db.trending_snapshots.inserted == []
 
@@ -566,3 +614,243 @@ async def test_a_repo_in_cooldown_does_not_take_one_of_the_ten_places(site, writ
     await agent.scan(_Db(posted={urls[0]: 3}), now=_NOW)
 
     assert [post["project"]["url"] for post in written] == urls[1:11]
+
+
+async def test_a_launch_missing_from_healthy_trending_is_found_by_search(
+    site, written, capsys
+):
+    launch = _repo(
+        "acme/voice-agent",
+        created="2026-11-20T00:00:00Z",
+        stars=30_000,
+        forks=4_000,
+        description="Desktop voice agent",
+    )
+    site.search = {"fresh": [launch], "llm": [{**launch, "full_name": "Acme/Voice-Agent"}]}
+    site.histories["acme/voice-agent"] = _history([9_000, 9_000, 8_000, 0, 0, 0, 0])
+    site.failing_searches = {"ai"}
+
+    considered = await agent.scan(_Db(), now=_NOW)
+
+    assert [p["project"]["url"] for p in written] == [
+        "https://github.com/acme/voice-agent"
+    ]
+    assert considered == _FIXTURE_SLUGS + 1
+    assert site.searches[0]["q"] == "created:>2026-11-12 stars:>100"
+    assert site.searches[0]["per_page"] == 100
+    assert "search ai failed" in capsys.readouterr().out
+
+
+async def test_every_discovery_route_failing_raises(site, written):
+    site.pages["https://github.com/trending?since=daily"] = 503
+    site.failing_searches = {"fresh", "ai", "llm", "agent", *_AGE_KEYS}
+
+    with pytest.raises(RuntimeError, match="every discovery route failed"):
+        await agent.scan(_Db(), now=_NOW)
+
+
+async def test_a_licence_text_repo_is_not_in_scope(site, written):
+    repo = _repo(
+        "acme/nc-licence",
+        created="2026-11-20T00:00:00Z",
+        stars=4_000,
+        forks=300,
+        description="MIT + NO CLAUDE License (MITNC-1.0): terms except for Anthropic",
+    )
+    site.search = {"fresh": [repo]}
+    site.histories["acme/nc-licence"] = _history([500] * 7)
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert written == []
+
+
+async def test_a_licence_mention_in_the_readme_alone_is_not_in_scope(site, written):
+    repo = _repo(
+        "acme/night-club",
+        created="2026-11-20T00:00:00Z",
+        stars=3_000,
+        forks=300,
+        description="A shop",
+    )
+    site.search = {"fresh": [repo]}
+    site.readmes["acme/night-club"] = "MIT licence. Copyright (c) 2026 Claude Dupont."
+    site.histories["acme/night-club"] = _history([400] * 7)
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert written == []
+
+
+async def test_a_featured_repo_leaves_its_place_to_the_next_and_overflow_is_logged(
+    site, written, capsys
+):
+    urls = await _eligible_day(site, 12)
+
+    await agent.scan(_Db(featured=[urls[0]]), now=_NOW)
+
+    assert [post["project"]["url"] for post in written] == urls[1:11]
+    out = capsys.readouterr().out
+    assert f"over the 10-post cap: {urls[11].removeprefix('https://github.com/')}" in out
+
+
+async def test_one_age_search_failing_leaves_the_others(site, written, capsys):
+    launch = _repo(
+        "acme/summer-agent",
+        created="2026-07-01T00:00:00Z",
+        stars=9_000,
+        forks=900,
+        description="AI agent for the terminal",
+    )
+    site.search = {_AGE_KEYS[3]: [launch]}
+    site.histories["acme/summer-agent"] = _history([300] * 7)
+    site.failing_searches = {_AGE_KEYS[0]}
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert [p["project"]["url"] for p in written] == [launch["html_url"]]
+    assert f"search {_AGE_KEYS[0]} failed" in capsys.readouterr().out
+
+
+async def test_trending_repos_are_always_looked_up_and_the_251st_other_is_not(
+    site, written, capsys
+):
+    # Same age, so stars order them: other-250 is the slowest of 251.
+    others = [
+        _repo(
+            f"acme/other-{i:03}",
+            created="2026-07-01T00:00:00Z",
+            stars=10_000 - i,
+            forks=10,
+        )
+        for i in range(251)
+    ]
+    site.search = {_AGE_KEYS[3]: others[::-1]}
+
+    await agent.scan(_Db(), now=_NOW)
+
+    looked_up = set(site.looked_up)
+    assert "acme/other-249" in looked_up and "acme/other-250" not in looked_up
+    assert len(looked_up) == _FIXTURE_SLUGS + 250
+    assert "1 candidate(s) beyond the 250 star-history budget" in capsys.readouterr().out
+
+
+async def test_a_repo_under_100_stars_this_week_costs_no_readme_or_hn_request(
+    site, written
+):
+    quiet = _repo("acme/quiet", created="2026-11-20T00:00:00Z", stars=500, forks=5)
+    site.search = {"fresh": [quiet]}
+    site.histories["acme/quiet"] = _history([99, 0, 0, 0, 0, 0, 0])
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert "acme/quiet" in site.looked_up
+    assert not [u for u in site.requested if "acme/quiet" in u and "history" not in u]
+
+
+async def test_unreadable_digest_memory_still_lets_the_scan_post(site, written, capsys):
+    urls = await _eligible_day(site, 2)
+    db = _Db()
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("read failed")
+
+    db.digests.find = broken
+
+    await agent.scan(db, now=_NOW)
+
+    assert [post["project"]["url"] for post in written] == urls
+    assert "digest memory unreadable" in capsys.readouterr().out
+
+
+async def test_the_over_cap_log_names_only_publishable_repos(site, written, capsys):
+    urls = await _eligible_day(site, 13)
+
+    await agent.scan(_Db(posted={urls[11]: 3}), now=_NOW)
+
+    over = next(
+        line for line in capsys.readouterr().out.splitlines() if "over the" in line
+    )
+    slugs = [url.removeprefix("https://github.com/") for url in urls]
+    assert over.endswith(f"cap: {slugs[10]}, {slugs[12]}")
+
+
+def _quota(remaining):
+    return _Response(payload={"resources": {"core": {"remaining": remaining}}})
+
+
+class _NotJson(_Response):
+    def json(self):
+        raise ValueError("not JSON")
+
+
+@pytest.mark.parametrize(
+    "answer, budget",
+    [
+        (_quota(4999), 700),
+        (_quota(4000), 700),
+        (_quota(3999), 250),
+        (_quota(60), 250),
+        (_quota("5000"), 250),
+        (_quota(None), 250),
+        (_Response(payload={}), 250),
+        (_Response(payload=[]), 250),
+        (_Response(500, {}), 250),
+        (_Response(401, {"resources": {"core": {"remaining": 5000}}}), 250),
+        (_NotJson(), 250),
+        (httpx.ConnectError("boom"), 250),
+    ],
+)
+async def test_the_token_quota_picks_the_history_budget(
+    site, written, capsys, answer, budget
+):
+    site.rate_limit = answer
+    site.search["fresh"] = [
+        _repo(f"many/repo-{i}", created="2026-11-20T00:00:00Z", stars=200, forks=10)
+        for i in range(800)
+    ]
+
+    await agent.scan(_Db(), _NOW)
+
+    assert sum(slug.startswith("many/") for slug in site.looked_up) == budget
+    assert f"star-history budget: {budget}" in capsys.readouterr().out
+
+
+async def test_readmes_are_read_eight_at_once_and_repos_keep_their_order(
+    site, written, monkeypatch
+):
+    slugs = [f"many/repo-{i:02}" for i in range(20)]
+    site.search["fresh"] = [
+        _repo(slug, created="2026-11-20T00:00:00Z", stars=200, forks=10)
+        for slug in slugs
+    ]
+    for slug in slugs:
+        site.histories[slug] = _history([100] * 7)
+        site.readmes[slug] = "A CLI for developers."
+    reading: list[str] = []
+    most_at_once = 0
+
+    async def slow_readmes(_client, url, params=None, **_kwargs):
+        nonlocal most_at_once
+        if not url.endswith("/readme"):
+            return site.answer(url, params or {})
+        reading.append(url)
+        most_at_once = max(most_at_once, len(reading))
+        # Later repos answer first, so completion order is not request order.
+        number = url.split("repo-")[-1].split("/")[0] if "repo-" in url else "19"
+        for _ in range(20 - int(number)):
+            await _REAL_SLEEP(0)
+        reading.remove(url)
+        return site.answer(url, params or {})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", slow_readmes)
+
+    await agent.scan(_Db(), _NOW)
+
+    asked_hn = [
+        request.split('"')[1]
+        for request in site.requested
+        if request.startswith("https://hn.algolia.com/") and '"many/' in request
+    ]
+    assert most_at_once == 8
+    assert asked_hn == slugs

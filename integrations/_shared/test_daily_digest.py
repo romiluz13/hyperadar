@@ -282,7 +282,13 @@ class _FakeCursor:
         self._posts = posts
 
     def sort(self, key, direction=1):
-        self._posts.sort(key=lambda doc: doc.get(key, 0), reverse=direction < 0)
+        """One key, or a list of ``(key, direction)`` pairs as pymongo takes it."""
+        pairs = key if isinstance(key, list) else [(key, direction)]
+        for name, order in reversed(pairs):
+            default = "" if name in ("_id", "date") else 0
+            self._posts.sort(
+                key=lambda doc: doc.get(name, default), reverse=order < 0
+            )
         return self
 
     async def to_list(self, length):
@@ -297,15 +303,24 @@ def _kind_matches(post: dict, wanted) -> bool:
 
 
 class _FakePosts:
-    """Applies only the ``project.kind`` part of a query, plus sort and limit."""
+    """Applies ``project.kind`` and the ``postedAt`` window, plus sort and limit."""
 
     def __init__(self, posts):
         self._posts = posts
 
     def find(self, query=None, *args, **kwargs):
         wanted = (query or {}).get("project.kind")
+        window = (query or {}).get("postedAt", {})
+        older_than, since = window.get("$lt"), window.get("$gte")
         return _FakeCursor(
-            [p for p in self._posts if wanted is None or _kind_matches(p, wanted)]
+            [
+                p
+                for p in self._posts
+                if (wanted is None or _kind_matches(p, wanted))
+                # A fake post with no postedAt is one of today's.
+                and (older_than is None or p.get("postedAt", older_than) < older_than)
+                and (since is None or p.get("postedAt", since) >= since)
+            ]
         )
 
 
@@ -458,7 +473,7 @@ class TestGenerateDailyDigest:
         assert item["title"] == "awesome-repo"
         assert item["url"] == "https://github.com/owner/awesome-repo"
         assert item["kind"] == "repo"
-        assert item["blurb"] == "GitHub stars signal real adoption."
+        assert item["blurb"].startswith("300 GitHub stars in the last 7 days")
         assert item["score"] == 78
         assert (item["weeklyGain"], item["weeklyGainWindowDays"]) == (300, 7)
         assert "digestScore" not in item
@@ -716,7 +731,7 @@ class TestGenerateDailyDigest:
 
         result = await daily_digest.generate_daily_digest(db=db, now=self.NOW)
 
-        assert [item["title"] for item in result["items"]] == ["rerun", "new"]
+        assert [item["title"] for item in result["items"]] == ["new", "rerun"]
         query = db.digests.last_find_query
         assert query["digestType"] == "daily"
         assert query["createdAt"] == {"$gte": self.NOW - timedelta(days=30)}
@@ -758,33 +773,27 @@ class TestGenerateDailyDigest:
     async def test_grove_picks_no_longer_decide_what_goes_out(self, monkeypatch):
         """Grove naming one id neither shrinks nor reorders the digest."""
         sample_posts = [
-            _make_post(0, agent="@github-radar", rank_score=90),
             _slot_reddit("loud", 2109, comments=724),
-            _slot_video("talk", 900),
+            _slot_video("talk", 90_000),
         ]
         db = _FakeDatabase(sample_posts)
 
         async def fake_call_grove(posts):
             return [
                 {"id": 0, "what": _SUBSTANCE_WHAT},
-                {
-                    "id": 1,
-                    "blurb": "Grove blurb for the second item",
-                    "what": _SUBSTANCE_WHAT,
-                },
+                {"id": 1, "blurb": "Grove blurb for the second item"},
             ]
 
         monkeypatch.setattr(daily_digest, "_call_grove", fake_call_grove)
 
         result = await daily_digest.generate_daily_digest(db=db, now=self.NOW)
 
-        # The repo has no star history; a below-floor video tops up to two.
         first, second = result["items"]
         assert first["signalValue"] == 2109
         assert first["signalDelta"] == 724
         assert first["blurb"] == "blurb"  # no Grove blurb for id 0: body stands in
         assert second["blurb"] == "Grove blurb for the second item"
-        assert result["belowFloor"] is True
+        assert result["belowFloor"] is False
 
     async def test_backfill_uses_body_as_blurb(self, monkeypatch):
         """Items without a Grove blurb use the post body, truncated to 100."""
@@ -827,7 +836,10 @@ class TestGenerateDailyDigest:
         )
 
         assert [item["title"] for item in result["items"]] == ["r1", "video"]
-        assert all(item["blurb"] == "blurb" for item in result["items"])
+        assert [item["blurb"] for item in result["items"]] == [
+            "500 GitHub stars in the last 7 days (30 on the latest full day).",
+            "blurb",
+        ]
 
     async def test_a_grove_failure_costs_the_blurbs_not_the_digest(self, monkeypatch):
         _fake_star_history(monkeypatch, {"acme/tool": 500})
@@ -841,7 +853,9 @@ class TestGenerateDailyDigest:
             db=_FakeDatabase([_slot_repo("tool")]), now=self.NOW
         )
 
-        assert result["items"][0]["blurb"] == "blurb"
+        assert result["items"][0]["blurb"] == (
+            "500 GitHub stars in the last 7 days (30 on the latest full day)."
+        )
 
 
 _OPENSRE_ABOUT = "The open-source agent for CI/CD reliability."
@@ -1587,7 +1601,8 @@ class TestDigestCountRules:
             _slot_show_hn("launch", 180),
             _slot_video("video", 40000),
         ]
-        return posts, {f"acme/{name}": _stars(500) for name in names}
+        evidence = {f"acme/{name}": _stars(500) for name in names}
+        return posts, {**evidence, "acme/gem-a": _stars(50), "acme/gem-b": _stars(50)}
 
     def test_when_all_eleven_slots_qualify_the_video_is_dropped(self):
         result = _compose(*self._every_slot(repos=5))
@@ -1606,17 +1621,7 @@ class TestDigestCountRules:
             "video",
         ]
 
-    def test_the_top_up_never_takes_a_second_item_of_one_kind(self):
-        posts = [
-            _slot_repo("slow"),
-            _slot_reddit("first", 2040),
-            _slot_reddit("second", 150),
-        ]
-        result = _compose(posts, {"acme/slow": _stars(60)})
-        assert _titles(result) == ["first"]
-        assert result["belowFloor"] is True
-
-    def test_the_top_up_takes_another_kind_when_one_exists(self):
+    def test_a_one_item_day_takes_nothing_below_a_floor(self):
         posts = [
             _slot_repo("slow"),
             _slot_reddit("first", 2040),
@@ -1624,12 +1629,14 @@ class TestDigestCountRules:
             _slot_video("small-video", 900),
         ]
         result = _compose(posts, {"acme/slow": _stars(60)})
-        assert _titles(result) == ["first", "small-video"]
+        assert _titles(result) == ["first"]
         assert result["belowFloor"] is True
 
-    def test_a_lone_item_is_sent_and_marked_below_floor(self):
+
+
+    def test_a_day_with_only_weak_items_sends_nothing(self):
         result = _compose([_slot_repo("slow"), _slot_video("video", 900)])
-        assert _titles(result) == ["video"]
+        assert result["chosen"] == []
         assert result["belowFloor"] is True
 
     def test_up_to_two_reddit_threads_strongest_first(self):
@@ -1660,7 +1667,7 @@ class TestHiddenGemSlot:
 
     def test_a_gem_under_100_stars_this_week_follows_the_repos(self):
         posts, evidence = _with_two_repos(_slot_gem("tiny-agent"), _slot_reddit("thread", 900))
-        evidence["acme/tiny-agent"] = _stars(12)
+        evidence["acme/tiny-agent"] = _stars(30)
         result = _compose(posts, evidence)
         assert _slots(result) == ["repo", "repo", "gem", "reddit"]
         assert _titles(result)[2] == "tiny-agent"
@@ -1671,14 +1678,17 @@ class TestHiddenGemSlot:
         gem = _compose(posts, evidence)["chosen"][2]
         assert (gem["evidence"]["starsThisWeek"], gem["evidence"]["starsToday"]) == (40, 9)
 
-    def test_a_gem_with_unknown_star_history_still_qualifies(self):
-        result = _compose(*_with_two_repos(_slot_gem("new-agent")))
-        assert _slots(result) == ["repo", "repo", "gem"]
+    def test_a_gem_with_unknown_star_history_does_not_qualify(self):
+        posts, evidence = _with_two_repos(_slot_gem("new-agent"))
+        del evidence["acme/new-agent"]
+        assert _slots(_compose(posts, evidence)) == ["repo", "repo"]
 
-    def test_at_most_two_gems_by_hidden_gems_own_score(self):
+    def test_at_most_two_gems_by_today_s_hype_score(self):
         posts, evidence = _with_two_repos(
-            _slot_gem("low", rank_score=80), _slot_gem("top", rank_score=99), _slot_gem("mid", rank_score=90)
+            _slot_gem("low"), _slot_gem("top"), _slot_gem("mid")
         )
+        for name, week in (("low", 40), ("top", 90), ("mid", 60)):
+            evidence[f"acme/{name}"] = _stars(week)
         assert _titles(_compose(posts, evidence))[2:] == ["top", "mid"]
 
     def test_a_gem_already_leading_as_a_trending_repo_is_not_repeated(self):
@@ -1717,7 +1727,9 @@ class TestHiddenGemSlot:
         assert _slots(_compose(posts, evidence)) == ["repo", "repo"]
 
     async def test_a_gem_item_is_marked_hidden_gem_for_rombot(self, monkeypatch):
-        _fake_star_history(monkeypatch, {"acme/r1": 500, "acme/r2": 500})
+        _fake_star_history(
+            monkeypatch, {"acme/r1": 500, "acme/r2": 500, "acme/tiny-agent": 50}
+        )
 
         async def no_grove(entries):
             return []
@@ -1827,9 +1839,13 @@ def _slots(result) -> list[str]:
 
 
 def _with_two_repos(*others) -> tuple[list[dict], dict]:
-    """Two qualifying repos, so a gated-out item cannot slip in as a top-up."""
+    """Two qualifying repos, so a gated-out item would show beside them."""
     posts = [_slot_repo("r1"), _slot_repo("r2"), *others]
-    return posts, {"acme/r1": _stars(500), "acme/r2": _stars(500)}
+    evidence = {"acme/r1": _stars(500), "acme/r2": _stars(500)}
+    for post in others:
+        if post["agentHandle"] == "@hidden-gems" and post["signal"]["metric"] == "github_stars":
+            evidence[f"acme/{post['project']['title']}"] = _stars(50)
+    return posts, evidence
 
 
 class TestRedditGate:
@@ -1953,8 +1969,8 @@ class TestVideoGate:
         assert _slots(result) == ["repo", "repo"]
 
 
-class TestWeakDayAndTopUp:
-    """An empty slot stays empty; the 2-item top-up never admits a content failure."""
+class TestWeakDay:
+    """An empty slot stays empty, and nothing below a gate fills it."""
 
     def test_on_a_weak_day_the_slot_stays_empty_and_no_other_kind_fills_it(self):
         posts, evidence = _with_two_repos(
@@ -1967,17 +1983,15 @@ class TestWeakDayAndTopUp:
         assert _slots(result) == ["repo", "repo", "reddit", "reddit"]
         assert result["belowFloor"] is False
 
-    def test_the_top_up_ignores_engagement_floors_but_never_the_content_rule(self):
+    def test_neither_weak_engagement_nor_missing_content_gets_in(self):
         posts = [
             _slot_reddit("image", 2040, link="https://i.redd.it/x.png"),
-            _slot_reddit("gallery", 1500, link="https://www.reddit.com/gallery/abc"),
             _slot_reddit("legacy", 1200, body=None, link=None),
             _slot_reddit("small-text", 120, comments=5),
-            _slot_show_hn("url-only", 900, story_text=None),
             _slot_video("small-video", 900),
         ]
         result = _compose(posts)
-        assert _titles(result) == ["small-text", "small-video"]
+        assert result["chosen"] == []
         assert result["belowFloor"] is True
 
     def test_a_day_with_only_content_failures_sends_nothing(self):
@@ -2007,15 +2021,20 @@ class TestDigestGatesRegression:
             post["project"]["contentHref"] = link
         return posts
 
-    def test_the_image_posts_are_excluded_even_as_a_top_up(self):
+    def test_the_image_posts_are_excluded(self):
         posts = self._live_posts()
         assert [p["project"]["contentHref"] for p in posts[:2]] == [
             "https://i.redd.it/560sypctfn3i1.png",
             "https://i.redd.it/a9idfrkmbs3i1.jpeg",
         ]
-        # No repo evidence, so only that day's two hidden-gems repos qualify,
-        # as gems; neither image post gets in, as an item or a top-up.
-        result = _compose(posts)
+        # With measured stars for the two hidden-gems repos only, they alone
+        # qualify; neither image post gets in.
+        gems = {
+            daily_digest._repo_key(p): _stars(50)
+            for p in posts
+            if p["agentHandle"] == "@hidden-gems"
+        }
+        result = _compose(posts, gems)
         assert _slots(result) == ["gem", "gem"]
         assert {c["post"]["agentHandle"] for c in result["chosen"]} == {"@hidden-gems"}
         assert result["belowFloor"] is False
@@ -2048,15 +2067,7 @@ class TestNonRepoVerdictRule:
         result = _compose(*_with_two_repos(thread))
         assert _slots(result) == ["repo", "repo", "reddit"]
 
-    def test_the_top_up_never_admits_a_doubted_verdict(self):
-        inflated = _slot_reddit("inflated", 2040)
-        inflated["verdict"] = "inflated"
-        cooling = _slot_video("cooling-video", 900)
-        cooling["verdict"] = "cooling"
-        posts = [inflated, cooling, _slot_reddit("small", 120, comments=5)]
-        result = _compose(posts)
-        assert _titles(result) == ["small"]
-        assert result["belowFloor"] is True
+
 
 
 # 2026-11-27 dry run of 4726c55: one passing mention of Claude took the slot.
@@ -2091,10 +2102,7 @@ class TestShowHnTopicRule:
         result = _compose(*_with_two_repos(cli))
         assert _slots(result) == ["repo", "repo", "hn"]
 
-    def test_the_top_up_never_admits_an_off_topic_show_hn(self):
-        game = _slot_show_hn("Synth Patch Hero", 900, story_text=_SYNTH_STORY)
-        result = _compose([game, _slot_video("small-video", 900)])
-        assert _titles(result) == ["small-video"]
+
 
 
 def _undescribed(*posts) -> dict:
@@ -2125,12 +2133,7 @@ class TestNonRepoDescribedRule:
         result = _compose(posts, evidence, whats=_undescribed(*bare))
         assert _slots(result) == ["repo", "repo"]
 
-    def test_the_top_up_never_admits_an_undescribed_item(self):
-        bare = _slot_reddit("bare", 120, comments=5)
-        posts = [bare, _slot_reddit("small", 110, comments=5), _slot_video("v", 900)]
-        result = _compose(posts, whats=_undescribed(bare))
-        assert _titles(result) == ["small", "v"]
-        assert result["belowFloor"] is True
+
 
     def test_a_video_needs_no_what(self):
         result = _compose(*_with_two_repos(_slot_video("talk", 40_000)), whats={})
@@ -2400,3 +2403,228 @@ class TestGitHubApiPaths:
         post["project"]["url"] = "https://github.com/acme/..git"
         evidence = {"acme/.": _stars(500)}
         assert daily_digest.digest_candidates([post], evidence, set(), SLOT_NOW) == []
+
+
+class TestThinDaysStayShort:
+    """Weak evidence never fills a slot, however quiet the day."""
+
+    @pytest.mark.parametrize("stars", [29, None])
+    def test_a_gem_without_material_weekly_traction_is_rejected(self, stars):
+        posts, evidence = _with_two_repos(_slot_gem("tiny"))
+        if stars is None:
+            evidence.pop("acme/tiny", None)
+        else:
+            evidence["acme/tiny"] = _stars(stars)
+
+        assert _slots(_compose(posts, evidence)) == ["repo", "repo"]
+
+    def test_nothing_below_its_floor_tops_up_a_one_item_day(self):
+        posts = [_slot_repo("only"), _slot_reddit("quiet", 10, 1), _slot_video("clip", 5)]
+
+        result = _compose(posts, {"acme/only": _stars(500)})
+
+        assert _slots(result) == ["repo"]
+        assert result["belowFloor"] is True
+
+
+class TestSexualContent:
+    """An already stored post is judged on GitHub's live About and topics."""
+
+    async def test_a_stored_explicit_repo_or_gem_post_never_enters_the_digest(
+        self, monkeypatch
+    ):
+        posts = [_slot_repo("tool"), _slot_repo("studio"), _slot_gem("maker")]
+        _fake_star_history(
+            monkeypatch, {"acme/tool": 280, "acme/studio": 900, "acme/maker": 60}
+        )
+        _blurb_every_post(monkeypatch)
+        _fake_github(
+            monkeypatch,
+            repos={
+                "acme/studio": {"description": "An AI studio", "topics": ["nsfw"]},
+                "acme/maker": {"description": "Coding agent that makes hentai"},
+            },
+        )
+
+        result = await daily_digest.generate_daily_digest(
+            db=_FakeDatabase(posts), now=SLOT_NOW
+        )
+
+        assert [item["title"] for item in result["items"]] == ["tool"]
+
+
+class TestCorrectedEvidence:
+    """Old or generated numbers never reach a repo item; ties are stable."""
+
+    def _old(self, post: dict) -> dict:
+        post["postedAt"] = SLOT_NOW - timedelta(days=3)
+        return post
+
+    async def _items(self, monkeypatch, posts, db=None) -> list[dict]:
+        _fake_star_history(monkeypatch, {"acme/tool": 280, "acme/launch": 300})
+        _blurb_every_post(monkeypatch)
+        db = db or _FakeDatabase(posts)
+        result = await daily_digest.generate_daily_digest(db=db, now=SLOT_NOW)
+        return result["items"] if result else []
+
+    async def test_a_generated_blurb_never_replaces_a_repos_measured_line(
+        self, monkeypatch
+    ):
+        (item,) = await self._items(monkeypatch, [_slot_repo("tool")])
+        assert item["blurb"] == (
+            "280 GitHub stars in the last 7 days (30 on the latest full day)."
+        )
+
+    async def test_an_old_total_is_cleared_when_today_s_is_unknown(self, monkeypatch):
+        post = self._old(_slot_repo("tool"))
+        post["signal"]["value"] = 100
+        (item,) = await self._items(monkeypatch, [post])
+        assert (item["signalValue"], item["signalDelta"]) == (None, 280)
+
+    async def test_an_old_show_hn_post_drops_its_old_points(self, monkeypatch):
+        post = self._old(
+            _slot_show_hn("launch", 900, url="https://github.com/acme/launch")
+        )
+        _fake_github(monkeypatch, repos={"acme/launch": {"description": "Coding."}})
+        (item,) = await self._items(monkeypatch, [post])
+        assert (item["signalValue"], item["hnPoints"]) == (None, None)
+
+    def _memory_failing(self, db, times: int) -> list:
+        reads: list = []
+        find = db.digests.find
+
+        def flaky(*args, **kwargs):
+            reads.append(args)
+            if len(reads) <= times:
+                raise RuntimeError("read failed")
+            return find(*args, **kwargs)
+
+        db.digests.find = flaky
+        return reads
+
+    async def test_one_failed_memory_read_recovers(self, monkeypatch):
+        posts = [_slot_repo("tool")]
+        db = _FakeDatabase(posts)
+        reads = self._memory_failing(db, 1)
+
+        (item,) = await self._items(monkeypatch, posts, db)
+
+        assert item["title"] == "tool" and len(reads) == 2
+
+    async def test_two_failed_memory_reads_raise_and_store_nothing(self, monkeypatch):
+        posts = [_slot_repo("tool")]
+        db = _FakeDatabase(posts)
+        self._memory_failing(db, 2)
+
+        with pytest.raises(RuntimeError, match="digest memory unreadable"):
+            await self._items(monkeypatch, posts, db)
+
+        assert db.digests.upserted is None
+
+    def test_equal_scores_are_ordered_the_same_whatever_the_input_order(self):
+        posts = [_slot_repo("beta"), _slot_repo("alpha")]
+        evidence = {"acme/alpha": _stars(500), "acme/beta": _stars(500)}
+        assert _titles(_compose(posts, evidence)) == ["alpha", "beta"]
+        assert _titles(_compose(posts[::-1], evidence)) == ["alpha", "beta"]
+
+
+class TestReviewGaps:
+    """Task 15: where re-entry meets an older rule."""
+
+    async def _run(self, monkeypatch, posts, weekly, repos=None):
+        _fake_star_history(monkeypatch, weekly)
+        _blurb_every_post(monkeypatch)
+        _fake_github(monkeypatch, repos=repos or {})
+        result = await daily_digest.generate_daily_digest(
+            db=_FakeDatabase(posts), now=SLOT_NOW
+        )
+        return result["items"] if result else []
+
+    async def test_a_total_the_profile_cannot_confirm_is_null_on_todays_post(
+        self, monkeypatch
+    ):
+        post = _slot_repo("tool")
+        post["signal"]["value"] = 5_000
+        (item,) = await self._run(monkeypatch, [post], {"acme/tool": 280})
+        assert (item["signalValue"], item["signalDelta"]) == (None, 280)
+
+    @pytest.mark.parametrize(
+        "field, value",
+        [
+            ("title", "AI porn studio"),
+            ("description", "An NSFW image agent"),
+            ("topics", ["hentai"]),
+        ],
+    )
+    async def test_stored_text_is_judged_when_the_profile_lookup_fails(
+        self, monkeypatch, field, value
+    ):
+        marked = _slot_repo("studio")
+        marked["project"][field] = value
+        items = await self._run(
+            monkeypatch,
+            [marked, _slot_repo("tool")],
+            {"acme/studio": 900, "acme/tool": 280},
+        )
+        assert [item["url"] for item in items] == ["https://github.com/acme/tool"]
+
+    @pytest.mark.parametrize("total, slots", [(2_000, ["gem"]), (2_001, [])])
+    def test_a_gem_slot_needs_a_known_total_within_the_ceiling(self, total, slots):
+        posts, evidence = _with_two_repos(_slot_gem("grown"))
+        evidence["acme/grown"] = _stars(40, totalStars=total)
+        assert _slots(_compose(posts, evidence))[2:] == slots
+
+    def test_a_gem_over_the_ceiling_may_still_win_a_repo_slot(self):
+        evidence = {"acme/grown": _stars(400, totalStars=9_000)}
+        assert _slots(_compose([_slot_gem("grown")], evidence)) == ["repo"]
+
+    def test_gems_rank_by_today_s_evidence_not_the_stored_score(self):
+        posts, evidence = _with_two_repos(
+            _slot_gem("faded", rank_score=90),
+            _slot_gem("rising", rank_score=70),
+            _slot_gem("steady", rank_score=80),
+        )
+        for name, week in (("faded", 31), ("rising", 90), ("steady", 60)):
+            evidence[f"acme/{name}"] = _stars(week)
+        result = _compose(posts, evidence)
+        assert _titles(result)[2:] == ["rising", "steady"]
+
+    @pytest.mark.parametrize(
+        "linked, featured",
+        [
+            ("https://github.com/acme/r1", set()),
+            ("https://github.com/Acme/Seen/issues/1", {"https://github.com/acme/seen"}),
+        ],
+    )
+    def test_a_thread_about_a_repo_already_shown_takes_no_slot(self, linked, featured):
+        posts, evidence = _with_two_repos(
+            _slot_reddit("repeat", 900, link=linked),
+            _slot_reddit("other", 500),
+        )
+        result = _compose(posts, evidence, featured=featured)
+        assert _titles(result) == ["r1", "r2", "other"]
+
+
+class TestSafetyToolsAndRepeatThreads:
+    async def test_a_live_profile_outweighs_the_stored_name(self, monkeypatch):
+        _fake_star_history(monkeypatch, {"acme/nsfw-check": 280})
+        _blurb_every_post(monkeypatch)
+        _fake_github(
+            monkeypatch, repos={"acme/nsfw-check": {"description": "NSFW detection"}}
+        )
+
+        result = await daily_digest.generate_daily_digest(
+            db=_FakeDatabase([_slot_repo("nsfw-check")]), now=SLOT_NOW
+        )
+
+        assert [item["title"] for item in result["items"]] == ["nsfw-check"]
+
+    def test_two_threads_about_one_repo_take_one_slot(self):
+        link = "https://github.com/acme/elsewhere"
+        posts, evidence = _with_two_repos(
+            _slot_reddit("second", 700, link=link + "/issues/1"),
+            _slot_reddit("first", 900, link=link),
+            _slot_reddit("unrelated", 500),
+        )
+        result = _compose(posts, evidence)
+        assert _titles(result)[2:] == ["first", "unrelated"]
