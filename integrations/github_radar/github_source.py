@@ -1,5 +1,5 @@
 """GitHub's REST API for @github-radar: repo enrichment, README excerpts and the
-search fallback used when the trending pages fail (ADR 0007).
+repository searches that run beside the trending pages (ADR 0009).
 """
 
 import asyncio
@@ -22,10 +22,17 @@ _headers = (
 _RETRY_MAX_ATTEMPTS = 3
 _README_EXCERPT_CHARS = 2_000
 _SEARCH_URL = "https://api.github.com/search/repositories"
-FALLBACK_TOPICS = ("ai", "llm", "agent")
-FALLBACK_MAX_AGE = timedelta(days=90)
-FALLBACK_MIN_STARS = 100
-_FALLBACK_PER_QUERY = 30
+SEARCH_TOPICS = ("ai", "llm", "agent")
+TOPIC_SEARCH_MAX_AGE = timedelta(days=90)
+SEARCH_MIN_STARS = 100
+_PER_TOPIC_QUERY = 30
+# The launch search names no topic, so an untagged launch is still found.
+FRESH_LAUNCH_AGE = timedelta(days=14)
+_FRESH_PER_QUERY = 100
+# Creation age in days, any topic. 14 meets the launch search, which is strict.
+_AGE_WINDOWS = ((14, 30), (31, 60), (61, 90), (91, 180), (181, 365))
+SEARCH_COUNT = 1 + len(SEARCH_TOPICS) + len(_AGE_WINDOWS)
+_RETRY_AFTER_MAX_SECONDS = 30
 
 
 class EnrichmentFailed(RuntimeError):
@@ -56,14 +63,16 @@ def _repo(data: dict) -> Repo:
     )
 
 
-async def _get_with_retry(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
+async def _get_with_retry(
+    client: httpx.AsyncClient, url: str, params: dict | None = None
+) -> httpx.Response | None:
     """GET a GitHub API URL with simple retry on 429/5xx (exponential backoff).
 
     Returns the response on success, or None if all retries are exhausted.
     """
     for attempt in range(_RETRY_MAX_ATTEMPTS):
         try:
-            r = await client.get(url, headers=_headers)
+            r = await client.get(url, headers=_headers, params=params)
         except httpx.HTTPError as e:
             logging.warning(
                 "GitHub API request failed (attempt %d/%d): %s",
@@ -86,7 +95,9 @@ async def _get_with_retry(client: httpx.AsyncClient, url: str) -> httpx.Response
                 retry_after = r.headers.get("Retry-After")
                 if retry_after:
                     try:
-                        await asyncio.sleep(float(retry_after))
+                        await asyncio.sleep(
+                            min(float(retry_after), _RETRY_AFTER_MAX_SECONDS)
+                        )
                     except (TypeError, ValueError):
                         await asyncio.sleep(2**attempt)
                 else:
@@ -135,27 +146,66 @@ async def readme_excerpt(client: httpx.AsyncClient, slug: str) -> str:
     return content.decode("utf-8", errors="replace")[:_README_EXCERPT_CHARS]
 
 
-async def search_fallback(client: httpx.AsyncClient, now: datetime) -> list[Repo]:
-    """Young AI repos by stars, one search per topic in ``FALLBACK_TOPICS``.
+async def search_repos(
+    client: httpx.AsyncClient, now: datetime
+) -> tuple[list[Repo], int]:
+    """(repos, failed searches): launches, young AI repos, then repos by age.
 
-    Each topic is its own query, so the search needs no OR syntax. A failed
-    search raises: with trending already down, an empty pool would be silent.
+    One launch search, one search per topic in ``SEARCH_TOPICS`` (each its
+    own query, so no OR syntax) and one per window in ``_AGE_WINDOWS``.
+    Only the first page of each is read. A failed search is logged and counted,
+    and the others still count. Repos are unique by lowercase ``owner/repo``.
     """
-    since = (now - FALLBACK_MAX_AGE).date().isoformat()
-    repos: dict[str, Repo] = {}
-    for topic in FALLBACK_TOPICS:
-        response = await client.get(
-            _SEARCH_URL,
-            params={
-                "q": f"topic:{topic} created:>{since} stars:>{FALLBACK_MIN_STARS}",
-                "sort": "stars",
-                "order": "desc",
-                "per_page": _FALLBACK_PER_QUERY,
-            },
-            headers=_headers,
+    launched = (now - FRESH_LAUNCH_AGE).date().isoformat()
+    young = (now - TOPIC_SEARCH_MAX_AGE).date().isoformat()
+    fresh = f"created:>{launched} stars:>{SEARCH_MIN_STARS}"
+    queries = [("fresh", fresh, _FRESH_PER_QUERY)]
+    queries += [
+        (
+            topic,
+            f"topic:{topic} created:>{young} stars:>{SEARCH_MIN_STARS}",
+            _PER_TOPIC_QUERY,
         )
-        response.raise_for_status()
-        for item in response.json().get("items", []):
-            repo = _repo(item)
-            repos.setdefault(repo.slug, repo)
-    return list(repos.values())
+        for topic in SEARCH_TOPICS
+    ]
+    for low, high in _AGE_WINDOWS:
+        window = (
+            f"{(now - timedelta(days=high)).date()}.."
+            f"{(now - timedelta(days=low)).date()}"
+        )
+        queries.append(
+            (
+                f"created:{window}",
+                f"created:{window} stars:>{SEARCH_MIN_STARS}",
+                _FRESH_PER_QUERY,
+            )
+        )
+    repos: dict[str, Repo] = {}
+    failed = 0
+    for name, query, limit in queries:
+        response = await _get_with_retry(
+            client,
+            _SEARCH_URL,
+            params={"q": query, "sort": "stars", "order": "desc", "per_page": limit},
+        )
+        try:
+            if response is None:
+                raise ValueError("no answer")
+            response.raise_for_status()
+            payload = response.json()
+            found = [_repo(item) for item in payload["items"]]
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+            logging.warning("search %s failed: %s", name, e)
+            print(f"@github-radar search {name} failed: {e}", flush=True)
+            failed += 1
+            continue
+        total = payload.get("total_count", len(found))
+        truncated = f", truncated from {total}" if total > len(found) else ""
+        fresh = sum(repo.slug.lower() not in repos for repo in found)
+        print(
+            f"@github-radar search {name}: {len(found)} repos, {fresh} new{truncated}",
+            flush=True,
+        )
+        for repo in found:
+            repos.setdefault(repo.slug.lower(), repo)
+    return list(repos.values()), failed

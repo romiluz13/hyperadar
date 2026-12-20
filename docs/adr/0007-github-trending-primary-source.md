@@ -1,7 +1,7 @@
 # ADR 0007: GitHub trending is @github-radar's primary source
 
 **Date:** 2026-11-26
-**Status:** Accepted. Grilled plan, `.scratch/hyperadar-refactor/spec.md`. Supersedes ADR 0003 for @github-radar only; hidden-gems keeps ADR 0003.
+**Status:** Accepted. Grilled plan, `.scratch/hyperadar-refactor/spec.md`. Supersedes ADR 0003 for @github-radar only; hidden-gems keeps ADR 0003. Superseded in part by ADR 0009.
 
 ## Context
 

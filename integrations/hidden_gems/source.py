@@ -35,6 +35,7 @@ from _shared.mongo import (
     load_active_star_histories,
 )
 from _shared.run_notes import add_run_note
+from _shared.scope_keywords import marked_sexual
 from hidden_gems.tracker import track_daily_snapshots
 
 _github_token = os.environ.get("GITHUB_TOKEN", "")
@@ -300,7 +301,9 @@ async def keep_hidden_show_hn(
     limit: int = HIDDEN_GEMS_MAX_PER_RUN,
     client: httpx.AsyncClient | None = None,
 ) -> list[dict]:
-    """Up to ``limit`` Show HN launches that obey the gem rules: never posted, ≤2,000 stars.
+    """Up to ``limit`` Show HN launches that obey the gem rules.
+
+    Never posted, at most 2,000 stars and not marked as sexual content.
 
     A GitHub repo whose stars cannot be read (rate limit, outage) is dropped:
     the star ceiling must hold, not be assumed.
@@ -320,7 +323,8 @@ async def keep_hidden_show_hn(
             if slug:
                 try:
                     r = await client.get(f"https://api.github.com/repos/{slug}", headers=_headers)
-                    stars = r.json().get("stargazers_count") if r.status_code == 200 else None
+                    data = r.json() if r.status_code == 200 else {}
+                    stars = data.get("stargazers_count")
                 except (httpx.HTTPError, ValueError):
                     stars = None
                 if stars is None:
@@ -328,7 +332,52 @@ async def keep_hidden_show_hn(
                     continue
                 if stars > HIDDEN_GEM_MAX_STARS:
                     continue
+                if marked_sexual(
+                    data.get("name"), data.get("description"), data.get("topics")
+                ):
+                    logging.warning("Show HN %s skipped: sexual content", url)
+                    continue
             kept.append(candidate)
+    finally:
+        if owns_client:
+            await client.aclose()
+    return kept
+
+
+async def keep_safe_breakouts(
+    candidates: list[dict], client: httpx.AsyncClient | None = None
+) -> list[dict]:
+    """The candidates, less any breakout GitHub marks as sexual content.
+
+    A repo tracked before the rule, or marked since, is still in the pool. One
+    that GitHub cannot describe is dropped, as an unreadable Show HN repo is.
+    """
+    owns_client = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=30, follow_redirects=True)
+    kept = []
+    try:
+        for candidate in candidates:
+            url = candidate["url"]
+            slug = repo_slug(url)
+            if candidate.get("discovery_source") != "breakout" or not slug:
+                kept.append(candidate)
+                continue
+            try:
+                r = await client.get(
+                    f"https://api.github.com/repos/{slug}", headers=_headers
+                )
+                data = r.json() if r.status_code == 200 else None
+            except (httpx.HTTPError, ValueError):
+                data = None
+            if data is None:
+                logging.warning("Breakout %s skipped: GitHub profile unavailable", url)
+            elif marked_sexual(
+                data.get("name"), data.get("description"), data.get("topics")
+            ):
+                logging.warning("Breakout %s skipped: sexual content", url)
+            else:
+                kept.append(candidate)
     finally:
         if owns_client:
             await client.aclose()

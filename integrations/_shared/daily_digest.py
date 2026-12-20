@@ -1,11 +1,13 @@
-"""Daily digest — up to 10 items from the last 24h, composed by slots (ADR 0008).
+"""Daily digest — up to 10 items, composed by slots (ADR 0008, ADR 0009).
 
-Queries MongoDB for external agent posts, skips anything featured in the last
+Queries MongoDB for external agent posts from the last 24h, plus unfeatured
+repo posts from the last 7 days with today's star numbers, skips anything featured in the last
 30 daily digests, and fills slots in a fixed order: up to 5 repos ranked by the
 hype score on their star history, then up to 2 hidden gems, 2 Reddit threads,
 one non-GitHub Show HN post and one video, each ranked only within its own kind.
-A hidden gem is a repo @hidden-gems found on its own GitHub scan; it needs no
-star floor, only the repo scope rule and a `what`.
+A hidden gem is a repo @hidden-gems found on its own GitHub scan; it needs
+``DAILY_DIGEST_GEM_MIN_STARS_THIS_WEEK`` measured stars, the repo scope rule
+and a `what`.
 A non-repo item needs real content and real engagement: the
 Reddit gate reads ``project.bodyText`` and ``project.contentHref`` (written by
 reddit_pulse), the HN gate reads ``project.storyText`` (written by
@@ -60,7 +62,7 @@ from _shared.item_text import (  # noqa: E402
     safe_blurb,
     topic_emoji,
 )
-from _shared.scope_keywords import hn_on_topic  # noqa: E402
+from _shared.scope_keywords import hn_on_topic, marked_sexual  # noqa: E402
 from _shared.star_history import (  # noqa: E402
     StarHistoryBatchFailed,
     fetch_stars_this_week_batch,
@@ -75,12 +77,18 @@ DAILY_DIGEST_AGENT_HANDLES = [
 ]
 
 DAILY_DIGEST_MAX_ITEMS = 10
-# A thin day still sends two items (RomBot never trims below two).
+# Fewer items than this marks the digest belowFloor; nothing tops it up.
 DAILY_DIGEST_MIN_ITEMS = 2
 DAILY_DIGEST_MAX_REPOS = 5
 DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK = 100
+# A gem is small, but under this it has no adoption to report.
+DAILY_DIGEST_GEM_MIN_STARS_THIS_WEEK = 30
+# hidden-gems' ceiling; a gem that has since outgrown it is no longer hidden.
+DAILY_DIGEST_GEM_MAX_TOTAL_STARS = 2000
 DAILY_DIGEST_MEMORY_DAYS = 30
 DAILY_DIGEST_CANDIDATES_PER_SIDE = 50
+# A published repo that has not been featured competes again this long.
+DAILY_DIGEST_REENTRY_DAYS = 7
 # The slots after the repos, in message order, and how many items each holds.
 _SLOT_CAPACITY = {"gem": 2, "reddit": 2, "hn": 1, "video": 1}
 _OTHER_SLOTS = tuple(_SLOT_CAPACITY)
@@ -94,7 +102,7 @@ VIDEO_MIN_VIEWS = 20_000
 # youtube_trends scans only its CHANNELS allow list, and a stored video post
 # keeps no channel handle, so its author is the allow-list check.
 VIDEO_AGENT_HANDLE = "@youtube-trends"
-# The post's own verdict doubts the hype, so it never takes a slot or a top-up.
+# The post's own verdict doubts the hype, so it never takes a slot.
 NON_REPO_EXCLUDED_VERDICTS = frozenset({"inflated", "cooling"})
 # Grove describes this many candidates past each slot's capacity, repos
 # included; past them the slot stays empty.
@@ -212,6 +220,50 @@ async def _fetch_github_readme(client: httpx.AsyncClient, owner: str, repo: str)
     except (KeyError, TypeError, ValueError):
         return ""
     return _readme_text(markdown)
+
+
+def _reentry_filter(now: datetime, featured: set[str]) -> dict:
+    """Public repo posts older than today's window that no digest has featured.
+
+    Featured URLs are left out in the query, so they cannot fill the pool.
+    """
+    return {
+        **_daily_post_filter(since=now - timedelta(days=DAILY_DIGEST_REENTRY_DAYS)),
+        "postedAt": {
+            "$gte": now - timedelta(days=DAILY_DIGEST_REENTRY_DAYS),
+            "$lt": now - timedelta(hours=24),
+        },
+        "project.kind": "repo",
+        "project.url": {"$nin": sorted(featured)},
+    }
+
+
+def _current_numbers(candidate: dict, found: dict) -> dict:
+    """The candidate with its post's prose and signal rebuilt from today's evidence.
+
+    A post's body and signal hold the numbers of the day it was written; one
+    that today cannot confirm is cleared, never carried forward.
+    """
+    evidence, post = candidate["evidence"], candidate["post"]
+    week, today = evidence.get("starsThisWeek"), evidence.get("starsToday")
+    if week is None:
+        return candidate
+    body = f"{week:,} GitHub stars in the last 7 days"
+    if today is not None:
+        body += f" ({today:,} on the latest full day)"
+    post = {**post, "body": body + "."}
+    if _metric(post) == "github_stars":
+        total = found.get("totalStars")
+        signal = {**post["signal"], "delta": week}
+        signal["value"] = total
+        post["signal"] = signal
+    elif _metric(post) == "hn_points" and post.get("reentry"):
+        post["signal"] = {
+            **post["signal"],
+            "value": evidence.get("hnPoints"),
+            "delta": None,
+        }
+    return {**candidate, "post": post}
 
 
 def _daily_post_filter(since: datetime) -> dict:
@@ -339,6 +391,12 @@ def _is_github_repo(link: str) -> bool:
     return _host(link) in ("github.com", "www.github.com") and bool(_slug_key(link))
 
 
+def _linked_repo(post: dict) -> str | None:
+    """The repo a thread links to, if it links to one."""
+    link = post.get("project", {}).get("contentHref") or ""
+    return _slug_key(link) if _is_github_repo(link) else None
+
+
 def _has_content(candidate: dict) -> bool:
     """The content rule: what the item would say beyond its title."""
     post, slot = candidate["post"], candidate["slot"]
@@ -361,11 +419,21 @@ def _verdict_allowed(candidate: dict) -> bool:
     return candidate["post"].get("verdict") not in NON_REPO_EXCLUDED_VERDICTS
 
 
+def _gem_has_traction(candidate: dict) -> bool:
+    """A gem needs measured weekly stars; unknown history is not evidence."""
+    if candidate["slot"] != "gem":
+        return True
+    stars = candidate["evidence"].get("starsThisWeek")
+    return stars is not None and stars >= DAILY_DIGEST_GEM_MIN_STARS_THIS_WEEK
+
+
 def _on_topic(candidate: dict, evidence: dict) -> bool:
     """A Show HN post or a gem is about AI or dev tools; Reddit and video sources are scoped."""
     if candidate["slot"] == "gem":
         post = candidate["post"]
-        return _repo_in_scope([post], evidence.get(_repo_key(post), {}))
+        key = _repo_key(post)
+        found = evidence.get(key, {})
+        return not _marked_sexual(key, found, [post]) and _repo_in_scope([post], found)
     if candidate["slot"] != "hn":
         return True
     project = candidate["post"].get("project", {})
@@ -398,6 +466,22 @@ def _max_known(*values: int | None) -> int | None:
 _SCOPE_CHECKED_HANDLE = "@github-radar"
 
 
+def _marked_sexual(key: str, found: dict, repo_posts: list[dict]) -> bool:
+    """Judged on the live profile, or on what each post stored when it is missing.
+
+    The profile covers posts stored before the rule; the stored text covers a
+    failed profile lookup.
+    """
+    name = key.split("/")[-1]
+    if found.get("profileRead"):
+        return marked_sexual(name, found.get("about"), found.get("topics"))
+    projects = [post.get("project", {}) for post in repo_posts]
+    return marked_sexual(name, None, None) or any(
+        marked_sexual(p.get("title"), p.get("description"), p.get("topics"))
+        for p in projects
+    )
+
+
 def _repo_in_scope(repo_posts: list[dict], found: dict) -> bool:
     """Its names, About line and GitHub topics count as a title; a story needs two keywords.
 
@@ -420,7 +504,7 @@ def _repo_candidates(
 ) -> list[dict]:
     """Qualifying repos, strongest hype score first.
 
-    Every repo post (trending, fallback, hidden gems, a GitHub-linked Show HN)
+    Every repo post (trending, search, hidden gems, a GitHub-linked Show HN)
     joins one pool keyed by repo. A repo qualifies when it is in scope, outside
     the 30-day memory, with ``starsThisWeek`` of at least
     ``DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK``; unknown star history never
@@ -438,6 +522,8 @@ def _repo_candidates(
         if key in featured_repos:
             continue
         found = evidence.get(key, {})
+        if _marked_sexual(key, found, repo_posts):
+            continue
         stars_this_week = found.get("starsThisWeek")
         if (
             stars_this_week is None
@@ -446,13 +532,20 @@ def _repo_candidates(
         ):
             continue
         show_hn = [p for p in repo_posts if _metric(p) == "hn_points"]
+        # An old post's points are stale; today's lookup stands for it.
+        show_hn_now = [p for p in show_hn if not p.get("reentry")]
         post = next((p for p in repo_posts if p not in show_hn), repo_posts[0])
         hn_points, hn_comments = found.get("hnPoints"), found.get("hnComments")
-        if show_hn:
+        if show_hn_now:
             # The post stores the Show HN story's points but not its comments.
-            hn_points = max(int(_signal_value(p)) for p in show_hn)
+            hn_points = max(int(_signal_value(p)) for p in show_hn_now)
             hn_comments = None
-        stored_stars = int(_signal_value(post)) if post not in show_hn else None
+        # An old post's total is stale, so it never feeds the score.
+        stored_stars = (
+            int(_signal_value(post))
+            if post not in show_hn and not post.get("reentry")
+            else None
+        )
         score = hype_score(
             stars_this_week=stars_this_week,
             stars_today=found.get("starsToday") or 0,
@@ -474,19 +567,30 @@ def _repo_candidates(
                 },
             }
         )
-    candidates.sort(key=lambda c: c["evidence"]["hypeScore"], reverse=True)
+    candidates.sort(key=lambda c: (-c["evidence"]["hypeScore"], _repo_key(c["post"])))
     return candidates
 
 
-def _rank_value(post: dict) -> float:
-    """What a non-repo candidate ranks by within its kind: a gem by hidden-gems' score."""
-    if _other_slot(post) == "gem":
-        return post.get("rankScore") or 0
-    return _signal_value(post)
+def _rank_value(post: dict, found: dict, now: datetime) -> float:
+    """What a non-repo candidate ranks by within its kind.
+
+    A gem ranks by the hype score on today's evidence, since its stored
+    rankScore can be days old.
+    """
+    if _other_slot(post) != "gem":
+        return _signal_value(post)
+    return hype_score(
+        stars_this_week=found.get("starsThisWeek") or 0,
+        stars_today=found.get("starsToday") or 0,
+        total_stars=found.get("totalStars"),
+        hn_points=found.get("hnPoints"),
+        created_at=found.get("createdAt"),
+        now=now,
+    )
 
 
 def _other_candidates(
-    posts: list[dict], evidence: dict, featured: set[str]
+    posts: list[dict], evidence: dict, featured: set[str], now: datetime
 ) -> list[dict]:
     """Non-repo candidates in slot order, each slot ranked by ``_rank_value``.
 
@@ -502,10 +606,19 @@ def _other_candidates(
             continue
         if slot == "gem" and _repo_key(post) in featured_repos:
             continue
+        found = evidence.get(_repo_key(post) if slot == "gem" else url, {})
+        total = found.get("totalStars")
+        if (
+            slot == "gem"
+            and total is not None
+            and total > DAILY_DIGEST_GEM_MAX_TOTAL_STARS
+        ):
+            continue
+        rank = _rank_value(post, found, now)
         best = by_url.get(url)
-        if best is None or _rank_value(post) > _rank_value(best["post"]):
-            found = evidence.get(_repo_key(post) if slot == "gem" else url, {})
+        if best is None or rank > best["rank"]:
             by_url[url] = {
+                "rank": rank,
                 "post": post,
                 "slot": slot,
                 "evidence": {
@@ -523,7 +636,11 @@ def _other_candidates(
             }
     return sorted(
         by_url.values(),
-        key=lambda c: (_OTHER_SLOTS.index(c["slot"]), -_rank_value(c["post"])),
+        key=lambda c: (
+            _OTHER_SLOTS.index(c["slot"]),
+            -c["rank"],
+            _url(c),
+        ),
     )
 
 
@@ -552,8 +669,9 @@ def digest_candidates(
     leading = {_repo_key(c["post"]) for c in chosen[:DAILY_DIGEST_MAX_REPOS]}
     gated = [
         c
-        for c in _other_candidates(posts, evidence, featured)
+        for c in _other_candidates(posts, evidence, featured, now)
         if _has_content(c)
+        and _gem_has_traction(c)
         and _verdict_allowed(c)
         and _on_topic(c, evidence)
         and not (c["slot"] == "gem" and _repo_key(c["post"]) in leading)
@@ -562,7 +680,12 @@ def digest_candidates(
         kind = [c for c in gated if c["slot"] == slot]
         kind.sort(key=lambda c: not _meets_floor(c))
         chosen += kind[: capacity + SPARE_CANDIDATES]
-    return chosen
+    return [
+        _current_numbers(c, evidence.get(_repo_key(c["post"]), {}))
+        if c["slot"] in ("repo", "gem")
+        else c
+        for c in chosen
+    ]
 
 
 def compose_daily_digest(
@@ -586,10 +709,8 @@ def compose_daily_digest(
     strongest of its ``digest_candidates`` past its engagement floor whose
     gem, Reddit or HN item has a `what`. An empty slot stays empty: an unused
     slot is never refilled with another kind. When all eleven places fill, the
-    video is dropped. Under 2 items, candidates of the still-empty kinds (slot order,
-    then candidate order, one per kind) top the digest up towards 2, ignoring
-    only the engagement floors, and ``belowFloor`` is set; no cross-kind score
-    decides which.
+    video is dropped. A thin day stays short: nothing below its floor tops it
+    up, and ``belowFloor`` marks fewer than 2 items.
 
     Returns ``{"chosen": [{"post", "slot", "evidence"}, ...], "belowFloor"}``
     in message order.
@@ -606,42 +727,48 @@ def compose_daily_digest(
         and not (c["slot"] == "gem" and _repo_key(c["post"]) in leading)
     ]
     taken = {slot: 0 for slot in _SLOT_CAPACITY}
+    shown = leading | ({_slug_key(url) for url in featured} - {None})
     for candidate in others:
         slot = candidate["slot"]
+        if slot == "reddit" and _linked_repo(candidate["post"]) in shown:
+            continue
         if taken[slot] < _SLOT_CAPACITY[slot] and _meets_floor(candidate):
             taken[slot] += 1
             chosen.append(candidate)
-    filled = {slot for slot, count in taken.items() if count}
+            if slot == "gem":
+                shown.add(_repo_key(candidate["post"]))
+            if slot == "reddit":
+                shown.add(_linked_repo(candidate["post"]))
+                shown.discard(None)
     if len(chosen) > DAILY_DIGEST_MAX_ITEMS:
         chosen = [c for c in chosen if c["slot"] != "video"]
     below_floor = len(chosen) < DAILY_DIGEST_MIN_ITEMS
-    for candidate in others if below_floor else []:
-        if len(chosen) == DAILY_DIGEST_MIN_ITEMS:
-            break
-        if candidate["slot"] not in filled:
-            filled.add(candidate["slot"])
-            chosen.append(candidate)
     return {"chosen": chosen, "belowFloor": below_floor}
 
 
-async def _recently_featured_urls(db, now: datetime) -> set[str]:
+async def _recently_featured_urls(db, now: datetime) -> set[str] | None:
     """URLs in the last 30 days of daily digests, today's own run excluded.
 
-    ``servedUrls`` keeps the items of every run of a day: a rerun replaces
+    None when the memory cannot be read after one retry. ``servedUrls`` keeps the items of every run of a day: a rerun replaces
     ``items``, but RomBot may already have sent the earlier version.
     """
-    try:
-        docs = await db.digests.find(
-            {
-                "digestType": "daily",
-                "createdAt": {"$gte": now - timedelta(days=DAILY_DIGEST_MEMORY_DAYS)},
-                "date": {"$ne": now.strftime("%Y-%m-%d")},
-            },
-            {"items.url": 1, "servedUrls": 1},
-        ).to_list(None)
-    except Exception as e:
-        logger.warning("Digest memory skipped: %s", e)
-        return set()
+    for attempt in (1, 2):
+        try:
+            docs = await db.digests.find(
+                {
+                    "digestType": "daily",
+                    "createdAt": {
+                        "$gte": now - timedelta(days=DAILY_DIGEST_MEMORY_DAYS)
+                    },
+                    "date": {"$ne": now.strftime("%Y-%m-%d")},
+                },
+                {"items.url": 1, "servedUrls": 1},
+            ).to_list(None)
+            break
+        except Exception as e:
+            logger.warning("Digest memory unreadable (attempt %d of 2): %s", attempt, e)
+    else:
+        return None
     return {
         url
         for doc in docs
@@ -674,6 +801,7 @@ async def _repo_profile(client: httpx.AsyncClient, key: str, url: str) -> dict:
     hn = await fetch_hn_engagement(url)
     return {
         **_about_and_topics(data),
+        "profileRead": data is not None,
         "totalStars": stars if isinstance(stars, int) else None,
         "createdAt": _created_at(data),
         "hnPoints": hn["points"] if hn else None,
@@ -899,7 +1027,10 @@ def _digest_item(
         "url": project.get("url", ""),
         "kind": project.get("kind", "repo"),
         "hiddenGem": candidate["slot"] == "gem",
-        "blurb": _blurb(pick, post),
+        # A repo or gem keeps its code-built line: a written one can state other numbers.
+        "blurb": post["body"]
+        if candidate["slot"] in ("repo", "gem") and stars_this_week is not None
+        else _blurb(pick, post),
         "what": what,
         "emoji": topic_emoji(topics, f"{what or ''} {title}"),
         "verdict": post.get("verdict") or None,
@@ -927,7 +1058,9 @@ def _digest_item(
 async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | None:
     """Generate and store the daily digest. Returns the stored digest doc or None.
 
-    None means nothing to send: no posts in the last 24h, or none chosen.
+    None means nothing to send: no candidate posts, or none chosen.
+    Raises when the digest memory cannot be read, so nothing is sent twice and
+    a later schedule tries again.
     """
     if now is None:
         now = datetime.now(timezone.utc)
@@ -944,13 +1077,22 @@ async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | 
     for kind in ("repo", {"$ne": "repo"}):
         posts += (
             await db.posts.find({**post_filter, "project.kind": kind})
-            .sort("rankScore", -1)
+            .sort([("rankScore", -1), ("_id", 1)])
             .to_list(DAILY_DIGEST_CANDIDATES_PER_SIDE)
         )
+    featured = await _recently_featured_urls(db, now)
+    if featured is None:
+        raise RuntimeError("digest memory unreadable; no digest was generated")
+    # Its own cut, so older repos never push out today's posts.
+    waiting = (
+        await db.posts.find(_reentry_filter(now, featured))
+        .sort([("postedAt", -1), ("_id", 1)])
+        .to_list(DAILY_DIGEST_CANDIDATES_PER_SIDE)
+    )
+    posts += [{**post, "reentry": True} for post in waiting]
     if not posts:
         return None
 
-    featured = await _recently_featured_urls(db, now)
     evidence, star_history_failed = await _gather_evidence(posts, now)
     # Every candidate is described before any slot is filled, in one Grove
     # call, so a Reddit or HN item whose `what` fails frees its slot for the

@@ -29,6 +29,7 @@ compares them with trending's printed number. There star history is the
 measure, not an approximation.
 """
 
+import asyncio
 import logging
 import os
 from collections.abc import Sequence
@@ -53,6 +54,11 @@ _MIN_DENSE_SNAPSHOTS = 31
 # consistent time-of-day keeps backfilled docs sorted between their neighbors.
 _CAPTURE_TIME = time(12, 0)
 _DAY_SECONDS = 86400
+_BATCH_CONCURRENCY = 8
+# One batch never retries more than this, so retries cannot multiply a run's
+# request budget (the Actions token allows about 1,000 an hour).
+_SECOND_PASS_LOOKUPS = 50
+_SECOND_PASS_WAIT_SECONDS = 5
 
 _github_token = os.environ.get("GITHUB_TOKEN", "")
 _headers = {
@@ -258,10 +264,12 @@ async def fetch_stars_this_week_batch(
 ) -> tuple[dict[str, StarsThisWeek], dict[str, str]]:
     """Look up ``fetch_stars_this_week`` once per distinct slug.
 
-    Returns ``(results, failures)`` keyed by slug, logging each failure as a
-    warning. Raises ``StarHistoryBatchFailed`` when more than half of the
-    distinct slugs fail, so a broken source is never mistaken for a quiet
-    day. Calls run one at a time on a shared client.
+    Returns ``(results, failures)`` keyed by slug. Raises
+    ``StarHistoryBatchFailed`` at once when more than half of the distinct
+    slugs fail, so a broken source is never mistaken for a quiet day. Otherwise
+    the first ``_SECOND_PASS_LOOKUPS`` failures are tried once more after a
+    short wait, and each slug still failing is logged as excluded. At most
+    ``_BATCH_CONCURRENCY`` calls run at once on a shared client.
     """
     if now is None:
         now = datetime.now(timezone.utc)
@@ -271,22 +279,34 @@ async def fetch_stars_this_week_batch(
         client = httpx.AsyncClient(timeout=20)
     results: dict[str, StarsThisWeek] = {}
     failures: dict[str, str] = {}
-    try:
-        for slug in distinct:
+    limit = asyncio.Semaphore(_BATCH_CONCURRENCY)
+
+    async def look_up(slug: str) -> None:
+        async with limit:
             try:
                 results[slug] = await fetch_stars_this_week(
                     slug, now=now, client=client
                 )
+                failures.pop(slug, None)
             except Exception as e:
                 failures[slug] = repr(e)
                 logging.warning("Star-history lookup failed for '%s': %s", slug, e)
+
+    try:
+        await asyncio.gather(*map(look_up, distinct))
+        if len(failures) * 2 > len(distinct):
+            raise StarHistoryBatchFailed(
+                f"star history failed for {len(failures)} of {len(distinct)} repos"
+            )
+        if failures:
+            await asyncio.sleep(_SECOND_PASS_WAIT_SECONDS)
+            again = [slug for slug in distinct if slug in failures]
+            await asyncio.gather(*map(look_up, again[:_SECOND_PASS_LOOKUPS]))
     finally:
         if owns_client:
             await client.aclose()
-    if len(failures) * 2 > len(distinct):
-        raise StarHistoryBatchFailed(
-            f"star history failed for {len(failures)} of {len(distinct)} repos"
-        )
+    for slug, reason in failures.items():
+        logging.warning("Star history: excluding '%s': %s", slug, reason)
     return results, failures
 
 

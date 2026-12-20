@@ -595,3 +595,87 @@ async def test_written_show_hn_project_carries_the_story_text(monkeypatch):
     await agent.write_hidden_gem.ainvoke({"gem_url": url, "verdict": "emerging"})
 
     assert written["project"]["storyText"] == "I built this."
+
+
+async def test_show_hn_drops_a_repo_github_marks_as_sexual_content():
+    import httpx
+
+    from hidden_gems.source import keep_hidden_show_hn
+
+    class _Posts:
+        async def find_one(self, *_args, **_kwargs):
+            return None
+
+    class _Db:
+        posts = _Posts()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1]
+        topics = ["nsfw"] if name == "explicit" else ["cli"]
+        return httpx.Response(
+            200, json={"stargazers_count": 40, "name": name, "topics": topics}
+        )
+
+    candidates = [
+        {"url": "https://github.com/acme/explicit"},
+        {"url": "https://github.com/acme/fine"},
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        kept = await keep_hidden_show_hn(_Db(), candidates, client=client)
+
+    assert [c["url"] for c in kept] == ["https://github.com/acme/fine"]
+
+
+async def test_a_breakout_finalist_is_checked_on_github_before_it_is_posted():
+    import httpx
+
+    from hidden_gems.source import keep_safe_breakouts
+
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1]
+        asked.append(name)
+        if name == "unreadable":
+            return httpx.Response(500)
+        topics = ["nsfw"] if name == "explicit" else ["cli"]
+        return httpx.Response(200, json={"name": name, "topics": topics})
+
+    candidates = [
+        {"url": f"https://github.com/acme/{name}", "discovery_source": "breakout"}
+        for name in ("explicit", "unreadable", "fine")
+    ] + [{"url": "https://example.com/x", "discovery_source": "hacker_news"}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        kept = await keep_safe_breakouts(candidates, client=client)
+
+    assert [c["url"] for c in kept] == [
+        "https://github.com/acme/fine",
+        "https://example.com/x",
+    ]
+    assert asked == ["explicit", "unreadable", "fine"]
+
+
+async def test_the_candidates_offered_to_the_agent_passed_that_check(monkeypatch):
+    from hidden_gems import agent
+
+    checked = []
+
+    async def breakouts(_db):
+        return [{"url": "https://github.com/acme/explicit", "momentumScore": 90}]
+
+    async def nothing(*_args, **_kwargs):
+        return []
+
+    async def reject(candidates, client=None):
+        checked.extend(candidates)
+        return []
+
+    monkeypatch.setattr(agent, "_get_db", lambda: None)
+    monkeypatch.setattr(agent, "fetch_breakout_candidates", breakouts)
+    monkeypatch.setattr(agent, "fetch_hn_candidates", nothing)
+    monkeypatch.setattr(agent, "keep_hidden_show_hn", nothing)
+    monkeypatch.setattr(agent, "keep_safe_breakouts", reject)
+
+    answer = await agent.fetch_hidden_gem_candidates.ainvoke({})
+
+    assert answer == "No hidden gems found today." and len(checked) == 1
