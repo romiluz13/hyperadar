@@ -1,8 +1,10 @@
 import { getDb } from "./mongo.ts";
 import {
 	distinctProjectPostsPipeline,
+	exactRepoPostsPipeline,
 	mergeHybridResults,
 	recentPostsMatch,
+	settleSearch,
 	textOnlySearchPipeline,
 	textSearchPostsPipeline,
 	vectorSearchProjectsPipeline,
@@ -46,6 +48,18 @@ export async function recentFeedPosts() {
 
 export async function searchFeedPosts(query: string) {
 	const db = await getDb();
+	const exactPipeline = exactRepoPostsPipeline(query, 5);
+	const results = await settleSearch(
+		exactPipeline
+			? db.collection<FeedPost>("posts").aggregate<FeedPost>(exactPipeline).toArray()
+			: Promise.resolve([] as FeedPost[]),
+		rankedSearch(db, query),
+		100,
+	);
+	return results.map((post) => ({ ...post, _id: post._id.toString() }));
+}
+
+async function rankedSearch(db: Awaited<ReturnType<typeof getDb>>, query: string) {
 	const queryVector = await embedQuery(query);
 
 	if (!queryVector) {
@@ -53,7 +67,7 @@ export async function searchFeedPosts(query: string) {
 			.collection<FeedPost>("posts")
 			.aggregate<FeedPost>(textOnlySearchPipeline(query, 100))
 			.toArray();
-		return posts.map((post) => ({ ...post, _id: post._id.toString() }));
+		return posts;
 	}
 
 	// Run vector search against projects and text search against posts
@@ -83,9 +97,8 @@ export async function searchFeedPosts(query: string) {
 			.collection<FeedPost>("posts")
 			.aggregate<FeedPost>(textOnlySearchPipeline(query, 100))
 			.toArray();
-		return posts.map((post) => ({ ...post, _id: post._id.toString() }));
+		return posts;
 	}
 
-	const merged = mergeHybridResults(vectorPosts, textPosts).slice(0, 100);
-	return merged.map((post) => ({ ...post, _id: post._id.toString() }));
+	return mergeHybridResults(vectorPosts, textPosts).slice(0, 100);
 }
