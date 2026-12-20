@@ -88,7 +88,7 @@ async def test_a_quiet_day_run_reports_ok(monkeypatch, db):
     monkeypatch.setenv("GROVE_BASE_URL", "http://grove.invalid")
     monkeypatch.setattr(agent, "create_deep_agent", capture_tools)
     monkeypatch.setattr(
-        agent, "ChatOpenAI", lambda **_kw: _ToolCallingModel(messages=replies())
+        agent, "build_chat_model", lambda **_kw: _ToolCallingModel(messages=replies())
     )
     monkeypatch.setattr(runner.doctor, "preflight", no_preflight)
     for name in ("upsert_agent", "record_agent_success"):

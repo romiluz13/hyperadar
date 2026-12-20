@@ -37,7 +37,7 @@ def _fake_model_and_algolia(monkeypatch, algolia):
     monkeypatch.setenv("GROVE_MODEL", "fake")
     monkeypatch.setenv("GROVE_BASE_URL", "http://grove.invalid")
     monkeypatch.setattr(
-        agent, "ChatOpenAI", lambda **_kw: _ToolCallingModel(messages=iter(replies))
+        agent, "build_chat_model", lambda **_kw: _ToolCallingModel(messages=iter(replies))
     )
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
