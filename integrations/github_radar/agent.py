@@ -7,6 +7,7 @@ writes a post for each one outside the republish cooldown, up to ``MAX_POSTS_PER
 repo or sets a verdict (ADR 0007).
 """
 
+import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
@@ -37,6 +38,7 @@ from github_source import (
     SEARCH_COUNT,
     EnrichmentFailed,
     Repo,
+    core_requests_remaining,
     enrich,
     readme_excerpt,
     search_repos,
@@ -59,9 +61,13 @@ HYPE_TO_POST_SCORE = 25
 # The digest shows 3 repos; every post costs an embedding, a Port sync and
 # Atlas Free storage, and an uncapped run once wrote 51.
 MAX_POSTS_PER_RUN = 10
-# Star-history lookups for repos trending does not list. Runs use the Actions
-# token, about 1,000 requests an hour.
+# Star-history lookups for repos trending does not list. The Actions token allows
+# about 1,000 requests an hour, so a larger repository token is needed for more.
 _HISTORY_BUDGET = 250
+_LARGE_HISTORY_BUDGET = 700
+_LARGE_BUDGET_MIN_REMAINING = 4_000
+# At the large budget, one README at a time would not fit the run's time limit.
+_README_CONCURRENCY = 8
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,18 @@ async def _in_scope(client: httpx.AsyncClient, repo: Repo) -> bool:
     return reason is None
 
 
+async def _keep_in_scope(client: httpx.AsyncClient, repos: list[Repo]) -> list[Repo]:
+    """The in-scope repos, in the order given."""
+    limit = asyncio.Semaphore(_README_CONCURRENCY)
+
+    async def judge(repo: Repo) -> bool:
+        async with limit:
+            return await _in_scope(client, repo)
+
+    verdicts = await asyncio.gather(*map(judge, repos))
+    return [repo for repo, kept in zip(repos, verdicts) if kept]
+
+
 async def _hn_points_by_day(
     client: httpx.AsyncClient, slug: str, now: datetime
 ) -> dict[date, int]:
@@ -130,21 +148,34 @@ async def _hn_points_by_day(
     return points
 
 
-def _shortlist(repos: list[Repo], trending: set[str], now: datetime) -> list[Repo]:
+async def _history_budget(client: httpx.AsyncClient) -> int:
+    remaining = await core_requests_remaining(client)
+    budget = (
+        _LARGE_HISTORY_BUDGET
+        if remaining is not None and remaining >= _LARGE_BUDGET_MIN_REMAINING
+        else _HISTORY_BUDGET
+    )
+    _log(f"star-history budget: {budget}")
+    return budget
+
+
+def _shortlist(
+    repos: list[Repo], trending: set[str], now: datetime, budget: int
+) -> list[Repo]:
     """Every trending repo, then the fastest others by stars over age.
 
-    At most ``_HISTORY_BUDGET`` others.
+    At most ``budget`` others.
     """
     others = sorted(
         (repo for repo in repos if repo.slug.lower() not in trending),
         key=lambda r: (-r.stars / ((now - r.created_at).days + 1), r.slug.lower()),
     )
-    if len(others) > _HISTORY_BUDGET:
+    if len(others) > budget:
         _log(
-            f"{len(others) - _HISTORY_BUDGET} candidate(s) beyond the "
-            f"{_HISTORY_BUDGET} star-history budget"
+            f"{len(others) - budget} candidate(s) beyond the "
+            f"{budget} star-history budget"
         )
-    return [r for r in repos if r.slug.lower() in trending] + others[:_HISTORY_BUDGET]
+    return [r for r in repos if r.slug.lower() in trending] + others[:budget]
 
 
 async def _week_stars(
@@ -310,10 +341,12 @@ async def scan(db, now: datetime | None = None) -> int:
     """
     now = now or datetime.now(timezone.utc)
     async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        budget = await _history_budget(client)
         repos, printed_weekly, trending = await _discover(client, db, now)
-        shortlist = _shortlist(repos, trending, now)
+        shortlist = _shortlist(repos, trending, now, budget)
         weeks = await _week_stars(client, shortlist, printed_weekly, now)
-        kept = [r for r in shortlist if r.slug in weeks and await _in_scope(client, r)]
+        rising = [r for r in shortlist if r.slug in weeks]
+        kept = await _keep_in_scope(client, rising)
         scored = await _score(client, kept, weeks, now)
 
     # Unreadable memory skips nothing here; the digest refuses to run without it.

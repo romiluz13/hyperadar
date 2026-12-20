@@ -10,7 +10,9 @@ Launches with tens of thousands of stars were missing while Trending was healthy
 ## Decision
 
 - **Discovery:** every run reads the trending pages, one topic-independent search for repos created in the last 14 days with over 100 stars (first 100), the `ai`, `llm` and `agent` topic searches (90 days, first 30 each), and five topic-independent searches by creation age (14-30, 31-60, 61-90, 91-180 and 181-365 days, over 100 stars, first 100 each by stars): nine searches a run. One route failing leaves the others; all failing fails the run.
-- **Lookup budget:** every trending repo gets a star-history lookup. The others are ordered by total stars over age in days, ties by slug, and only the first 250 get one, because runs use the Actions token. The number beyond is logged.
+- **Lookup budget:** every trending repo gets a star-history lookup. The others are ordered by total stars over age in days, ties by slug. At scan start the radar reads GitHub's free `rate_limit` endpoint: with at least 4,000 core requests remaining, the first 700 get a lookup, otherwise 250, which fits the Actions token. An unreadable answer means 250. The chosen budget and the number beyond it are logged.
+- **README reads:** the scope check reads at most eight READMEs at once and keeps repo order. HN calls stay one at a time, because HN refused parallel calls.
+- **Editor keywords:** "visual studio code", "vscode" and "vs code" are shared keywords and count as one in a README, so VS Code themes and extensions are in scope. File managers, email clients and remote desktops are not.
 - **Floor first:** star history is read before the README and HN. A repo under 100 stars this week is dropped there, since it cannot take a repo slot.
 - **Lookup failures:** at most eight lookups run at once. Failures are tried once more, at most 50 of them, and what still fails is logged as excluded. Over half failing the first pass fails the batch. The digest shares this.
 - **Scope:** topics or the About line naming one AI or dev-tools keyword keep a repo; a README alone needs two distinct ones, as a Show HN story does.
@@ -27,7 +29,8 @@ Launches with tens of thousands of stars were missing while Trending was healthy
 
 - A repo older than 365 days is found only through Trending.
 - Each search reads one page sorted by total stars, so a slow-starting repo can sit below the cut in its age window.
-- A repo past the 250-lookup budget is not measured that day.
+- A repo past the lookup budget is not measured that day. Without a token that leaves at least 4,000 requests, the budget is 250.
+- Upstar and Trendshift are not automatic sources. Five of their visible in-scope repos were missed by discovery, gaining 345 to 1,242 stars that week; a larger budget does not close this. Both serve as a manual recall check. Upstar asks not to have its data copied in bulk or resold, and Trendshift lists API access in a paid plan (both read 2026-12-20). Reconsider if the operator permits it or the target includes repos gaining about 1,000 stars a week.
 - Repos over the 10-post cap are logged, not stored, so they cannot re-enter.
 - A repo whose only signal is one README keyword is missed, such as a compiler or a model repo with no topics. An off-topic repo whose README names two keywords passes.
 - Reddit threads are not judged by the repo they link.

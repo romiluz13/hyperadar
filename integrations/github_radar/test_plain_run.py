@@ -5,6 +5,7 @@ history and HN are faked per repo; every repo not named below answers with an
 empty About line and no README, so the scope filter drops it.
 """
 
+import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,8 @@ _NOW = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
 # Sunday 2026-11-22 00:00 UTC: the week holding _NOW.
 _THIS_WEEK = 1_795_305_600
 _DAY = 86_400
+# Held before the site fixture makes asyncio.sleep return without yielding.
+_REAL_SLEEP = asyncio.sleep
 _FIXTURES = Path(__file__).parent / "testdata" / "trending"
 _PAGES = {
     "https://github.com/trending?since=daily": "trending-daily.html",
@@ -100,12 +103,17 @@ class _Site:
         self.failing_searches: set[str] = set()
         self.looked_up: list[str] = []
         self.requested: list[str] = []
+        self.rate_limit: _Response | Exception = _Response(404, {})
 
     def answer(self, url, params):
         self.requested.append(f"{url} {params.get('query', '')}")
         if url in self.pages:
             page = self.pages[url]
             return _Response(page) if isinstance(page, int) else _Response(text=page)
+        if url == "https://api.github.com/rate_limit":
+            if isinstance(self.rate_limit, Exception):
+                raise self.rate_limit
+            return self.rate_limit
         if url == _SEARCH_URL:
             self.searches.append(params)
             first = params["q"].split()[0]
@@ -765,3 +773,84 @@ async def test_the_over_cap_log_names_only_publishable_repos(site, written, caps
     )
     slugs = [url.removeprefix("https://github.com/") for url in urls]
     assert over.endswith(f"cap: {slugs[10]}, {slugs[12]}")
+
+
+def _quota(remaining):
+    return _Response(payload={"resources": {"core": {"remaining": remaining}}})
+
+
+class _NotJson(_Response):
+    def json(self):
+        raise ValueError("not JSON")
+
+
+@pytest.mark.parametrize(
+    "answer, budget",
+    [
+        (_quota(4999), 700),
+        (_quota(4000), 700),
+        (_quota(3999), 250),
+        (_quota(60), 250),
+        (_quota("5000"), 250),
+        (_quota(None), 250),
+        (_Response(payload={}), 250),
+        (_Response(payload=[]), 250),
+        (_Response(500, {}), 250),
+        (_Response(401, {"resources": {"core": {"remaining": 5000}}}), 250),
+        (_NotJson(), 250),
+        (httpx.ConnectError("boom"), 250),
+    ],
+)
+async def test_the_token_quota_picks_the_history_budget(
+    site, written, capsys, answer, budget
+):
+    site.rate_limit = answer
+    site.search["fresh"] = [
+        _repo(f"many/repo-{i}", created="2026-11-20T00:00:00Z", stars=200, forks=10)
+        for i in range(800)
+    ]
+
+    await agent.scan(_Db(), _NOW)
+
+    assert sum(slug.startswith("many/") for slug in site.looked_up) == budget
+    assert f"star-history budget: {budget}" in capsys.readouterr().out
+
+
+async def test_readmes_are_read_eight_at_once_and_repos_keep_their_order(
+    site, written, monkeypatch
+):
+    slugs = [f"many/repo-{i:02}" for i in range(20)]
+    site.search["fresh"] = [
+        _repo(slug, created="2026-11-20T00:00:00Z", stars=200, forks=10)
+        for slug in slugs
+    ]
+    for slug in slugs:
+        site.histories[slug] = _history([100] * 7)
+        site.readmes[slug] = "A CLI for developers."
+    reading: list[str] = []
+    most_at_once = 0
+
+    async def slow_readmes(_client, url, params=None, **_kwargs):
+        nonlocal most_at_once
+        if not url.endswith("/readme"):
+            return site.answer(url, params or {})
+        reading.append(url)
+        most_at_once = max(most_at_once, len(reading))
+        # Later repos answer first, so completion order is not request order.
+        number = url.split("repo-")[-1].split("/")[0] if "repo-" in url else "19"
+        for _ in range(20 - int(number)):
+            await _REAL_SLEEP(0)
+        reading.remove(url)
+        return site.answer(url, params or {})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", slow_readmes)
+
+    await agent.scan(_Db(), _NOW)
+
+    asked_hn = [
+        request.split('"')[1]
+        for request in site.requested
+        if request.startswith("https://hn.algolia.com/") and '"many/' in request
+    ]
+    assert most_at_once == 8
+    assert asked_hn == slugs

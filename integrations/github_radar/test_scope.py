@@ -148,3 +148,32 @@ def test_a_repo_marked_as_sexual_content_is_dropped():
     reason = scope.drop_reason("acme/ai-studio", "AI NSFW generator", ["ai"])
 
     assert reason == "sexual content"
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Visual Studio Code, rebuilt in Rust",
+        "A theme for VSCode",
+        "Snippets for VS Code",
+        "A vs-code extension",
+    ],
+)
+def test_an_about_line_naming_the_editor_is_in_scope(description):
+    assert scope.drop_reason("rokartur/rscode", description, []) is None
+
+
+def test_a_file_manager_is_still_off_scope():
+    reason = scope.drop_reason(
+        "example/files", "A fast file manager for your desktop.", []
+    )
+
+    assert reason == scope.OFF_SCOPE
+
+
+def test_two_spellings_of_the_editor_in_a_readme_count_once():
+    readme = "Open the folder in Visual Studio Code (VS Code, or vscode)."
+
+    assert scope.drop_reason("example/dotfiles", "My files.", [], readme) == (
+        scope.OFF_SCOPE
+    )

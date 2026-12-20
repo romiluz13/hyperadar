@@ -16,6 +16,7 @@ _KEYWORDS = (
     r"|(?:large )?language models?|machine learning|deep learning"
     r"|developers?|devtools?|dev tools?|cli|sdk|ide|coding|codebase|code review"
     r"|code editor|compilers?|debuggers?|terminal|programming"
+    r"|visual studio code|vscode|vs code"
 )
 _KEYWORD_RE = re.compile(rf"\b(?:{_KEYWORDS})\b")
 HN_STORY_MIN_KEYWORDS = 2
@@ -97,6 +98,7 @@ def hn_on_topic(title: str, story_text: str) -> bool:
 
 
 def _keyword_root(match: str) -> str:
-    """One root for "dev tools" and "devtools", or "fine tuning" and "fine tune"."""
+    """One root for "dev tools" and "devtools", or "VS Code" and "Visual Studio Code"."""
     joined = match.replace(" ", "").removeprefix("large").removesuffix("s")
+    joined = joined.replace("visualstudio", "vs")
     return re.sub(r"tun(?:ed|ing)$", "tune", joined)

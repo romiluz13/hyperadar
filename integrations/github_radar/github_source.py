@@ -22,6 +22,7 @@ _headers = (
 _RETRY_MAX_ATTEMPTS = 3
 _README_EXCERPT_CHARS = 2_000
 _SEARCH_URL = "https://api.github.com/search/repositories"
+_RATE_LIMIT_URL = "https://api.github.com/rate_limit"
 SEARCH_TOPICS = ("ai", "llm", "agent")
 TOPIC_SEARCH_MAX_AGE = timedelta(days=90)
 SEARCH_MIN_STARS = 100
@@ -105,6 +106,20 @@ async def _get_with_retry(
             continue
         return r
     return None
+
+
+async def core_requests_remaining(client: httpx.AsyncClient) -> int | None:
+    """The core API requests left this hour, or None when GitHub cannot say.
+
+    One try, and no error text in the log: the request carries the token.
+    """
+    try:
+        response = await client.get(_RATE_LIMIT_URL, headers=_headers)
+        response.raise_for_status()
+        remaining = response.json()["resources"]["core"]["remaining"]
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        return None
+    return remaining if type(remaining) is int else None
 
 
 async def enrich(client: httpx.AsyncClient, slugs: list[str]) -> list[Repo]:
