@@ -93,7 +93,9 @@ class _Response:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise httpx.HTTPStatusError(
-                f"HTTP {self.status_code}", request=None, response=None
+                f"HTTP {self.status_code}",
+                request=None,
+                response=httpx.Response(self.status_code, headers=self.headers),
             )
 
 
@@ -116,9 +118,10 @@ class _Site:
         self.requested: list[str] = []
         self.rate_limit: _Response | Exception = _Response(404, {})
         self.findarepo: list[str] | int = []
-        # Judge scores by slug; None answers as an outage.
+        # Judge scores by slug: None for all is an outage, for one no answer.
         self.scores: dict[str, dict] | None = None
         self.judged: list[str] = []
+        self.missing: set[str] = set()
 
     def judge(self, payload):
         if self.scores is None:
@@ -126,7 +129,9 @@ class _Site:
         entries = json.loads(payload["contents"][0]["parts"][0]["text"])
         self.judged += [e["title"] for e in entries]
         rows = [
-            {"id": e["id"], **_JUNK, **self.scores.get(e["title"], {})} for e in entries
+            {"id": e["id"], **_JUNK, **(self.scores.get(e["title"], {}) or {})}
+            for e in entries
+            if self.scores.get(e["title"], {}) is not None
         ]
         part = {"text": json.dumps(rows)}
         return _Response(payload={"candidates": [{"content": {"parts": [part]}}]})
@@ -167,6 +172,8 @@ class _Site:
                 return _Response(404, {"message": "Not Found"})
             content = base64.b64encode(self.readmes[slug].encode()).decode()
             return _Response(payload={"content": content, "encoding": "base64"})
+        if slug in self.missing:
+            return _Response(404, {"message": "Not Found"})
         if self.repo_status:
             return _Response(self.repo_status, {"message": "boom"})
         return _Response(
@@ -976,3 +983,42 @@ async def test_findarepo_failing_costs_nothing_else(site, written):
     await agent.scan(_Db(), now=_NOW)
 
     assert written
+
+
+async def test_dead_findarepo_names_do_not_cost_the_trending_repos(site, written):
+    _trending_day(site)
+    site.findarepo = [f"gone/repo-{n}" for n in range(100)]
+    site.missing = set(site.findarepo)
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert "elementalsouls/Claude-BugHunter" in [p["project"]["title"] for p in written]
+
+
+async def test_a_repo_the_judge_cannot_read_falls_to_the_word_rules(
+    site, written, judge_on
+):
+    _trending_day(site)
+    site.scores = {
+        "firecrawl/firecrawl": _GREAT,
+        "elementalsouls/Claude-BugHunter": None,
+        "nginx/nginx": None,
+    }
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert [p["project"]["title"] for p in written] == [
+        "firecrawl/firecrawl",
+        "elementalsouls/Claude-BugHunter",
+    ]
+
+
+async def test_the_judge_s_reasons_stay_out_of_the_public_log(
+    site, written, judge_on, capsys
+):
+    _trending_day(site)
+    site.scores = {"firecrawl/firecrawl": _GREAT}
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert _JUNK["reason"] not in capsys.readouterr().out

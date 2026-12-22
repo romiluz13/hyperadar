@@ -7,11 +7,12 @@ import base64
 import binascii
 import logging
 import os
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import httpx
+
+from _shared.engagement import is_repo_segment
 
 _token = os.environ.get("GITHUB_TOKEN", "")
 _headers = (
@@ -38,7 +39,7 @@ _RETRY_AFTER_MAX_SECONDS = 30
 # findarepo's published daily list. Only the names are used: every number is
 # measured here.
 _FINDAREPO_URL = "https://findarepo.com/data/trending.json"
-_SLUG_RE = re.compile(r"[\w.-]+/[\w.-]+")
+_FINDAREPO_MAX = 100
 
 
 class EnrichmentFailed(RuntimeError):
@@ -176,8 +177,18 @@ async def findarepo_slugs(client: httpx.AsyncClient) -> list[str]:
         response = await client.get(_FINDAREPO_URL)
         response.raise_for_status()
         slugs = [item["repo"] for item in response.json()["items"]]
-        return [slug for slug in slugs if _SLUG_RE.fullmatch(slug)]
-    except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+        return [
+            slug
+            for slug in slugs[:_FINDAREPO_MAX]
+            if slug.count("/") == 1 and all(map(is_repo_segment, slug.split("/")))
+        ]
+    except (
+        httpx.HTTPError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ) as e:
         logging.warning("findarepo list unavailable: %r", e)
         return []
 

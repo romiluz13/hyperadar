@@ -221,7 +221,10 @@ GREAT = {
 
 
 def _judge_with(monkeypatch, scores: dict[str, dict] | None):
-    """Gemini at the network edge: scores by item title, or an outage for None."""
+    """Gemini at the network edge: scores by item title, or an outage for None.
+
+    A title scored None gets no answer.
+    """
 
     class Gemini:
         def __init__(self, **_kwargs):
@@ -242,7 +245,9 @@ def _judge_with(monkeypatch, scores: dict[str, dict] | None):
                 return httpx.Response(503, request=request)
             entries = jsonlib.loads(json["contents"][0]["parts"][0]["text"])
             rows = [
-                {"id": e["id"], **JUNK, **scores.get(e["title"], {})} for e in entries
+                {"id": e["id"], **JUNK, **(scores.get(e["title"], {}) or {})}
+                for e in entries
+                if scores.get(e["title"], {}) is not None
             ]
             part = {"text": jsonlib.dumps(rows)}
             body = {"candidates": [{"content": {"parts": [part]}}]}
@@ -288,7 +293,7 @@ async def test_the_judge_leads_with_value_and_drops_what_is_not_worth_sending(
         assert result["judgements"][0] == {
             "url": "https://github.com/acme/quiet",
             "value": 5.0,
-            "reason": "Worth trying today.",
+            **GREAT,
         }
         # Items are served to the public as stored, so no reason goes in one.
         assert "reason" not in result["items"][0]
@@ -379,5 +384,64 @@ async def test_without_the_judge_a_news_link_alone_is_not_enough(db, monkeypatch
         result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
 
         assert NEWS_TITLE not in [item["title"] for item in result["items"]]
+    finally:
+        _cleanup(db)
+
+
+async def test_an_item_the_judge_cannot_read_falls_to_the_word_rule(db, monkeypatch):
+    _seed_two_more_repos(db, monkeypatch)
+    # @github-radar's posts passed its scope check; "quiet" has no AI word.
+    unread = {"loud": None, "quiet": None}
+    _judge_with(monkeypatch, {**unread, "slot-test-repo": GREAT, "slottest": GREAT})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        titles = [item["title"] for item in result["items"]]
+        assert titles == ["slot-test-repo", "loud", "slottest"]
+    finally:
+        _cleanup(db)
+
+
+async def test_a_judge_that_rejects_everything_does_not_cancel_the_digest(
+    db, monkeypatch
+):
+    _seed(db, monkeypatch)
+    _judge_with(monkeypatch, {})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["url"] for item in result["items"]] == [REPO_URL, THREAD_URL]
+        assert result["judged"] is False
+    finally:
+        _cleanup(db)
+
+
+async def test_no_judgement_overrides_the_hard_rules(db, monkeypatch):
+    _seed(db, monkeypatch)
+    stars = {"source": "github", "metric": "github_stars", "value": 900}
+    votes = {"source": "reddit", "metric": "upvotes", "value": 900, "delta": 90}
+    awesome, nudes = "https://github.com/acme/awesome-agents", "An nsfw nudify app"
+    link = "https://news.example.com/app"
+    thread = "https://www.reddit.com/r/LocalLLaMA/comments/nudestest"
+    db.posts.insert_many(
+        [
+            _post("@hidden-gems", "repo", awesome, stars),
+            _post(
+                "@reddit-pulse", "thread", thread, votes, title=nudes, contentHref=link
+            ),
+        ]
+    )
+
+    async def fake_batch(slugs, now=None, client=None):
+        weekly = {"starsThisWeek": 500, "starsToday": 30, "days": []}
+        return {"acme/awesome-agents": weekly, "acme/slot-test-repo": weekly}, {}
+
+    monkeypatch.setattr(daily_digest, "fetch_stars_this_week_batch", fake_batch)
+    good = ["awesome-agents", nudes, "slot-test-repo"]
+    _judge_with(monkeypatch, dict.fromkeys(good, GREAT))
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == ["slot-test-repo"]
     finally:
         _cleanup(db)

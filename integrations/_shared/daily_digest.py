@@ -46,6 +46,7 @@ import logging
 import os
 import re
 import sys
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -70,7 +71,11 @@ from _shared.item_text import (  # noqa: E402
     safe_blurb,
     topic_emoji,
 )
-from _shared.scope_keywords import hn_on_topic, marked_sexual  # noqa: E402
+from _shared.scope_keywords import (  # noqa: E402
+    hn_on_topic,
+    is_awesome_list,
+    marked_sexual,
+)
 from _shared.star_history import (  # noqa: E402
     StarHistoryBatchFailed,
     fetch_stars_this_week_batch,
@@ -453,11 +458,16 @@ def _gem_has_traction(candidate: dict) -> bool:
     return stars is not None and stars >= DAILY_DIGEST_GEM_MIN_STARS_THIS_WEEK
 
 
-def _sexual_gem(candidate: dict, evidence: dict) -> bool:
-    if candidate["slot"] != "gem":
-        return False
-    key = _repo_key(candidate["post"])
-    return _marked_sexual(key, evidence.get(key, {}), [candidate["post"]])
+def _breaks_a_hard_rule(candidate: dict, evidence: dict) -> bool:
+    """Sexual content or an awesome-* gem, which no judgement lets in."""
+    post = candidate["post"]
+    if candidate["slot"] == "gem":
+        key = _repo_key(post)
+        return is_awesome_list(key.split("/")[-1]) or _marked_sexual(
+            key, evidence.get(key, {}), [post]
+        )
+    project = post.get("project", {})
+    return marked_sexual(project.get("title"), project.get("description"), None)
 
 
 def _on_topic(candidate: dict, evidence: dict) -> bool:
@@ -561,7 +571,9 @@ def _repo_candidates(
         if key in featured_repos:
             continue
         found = evidence.get(key, {})
-        if _marked_sexual(key, found, repo_posts):
+        if is_awesome_list(key.split("/")[-1]) or _marked_sexual(
+            key, found, repo_posts
+        ):
             continue
         stars_this_week = found.get("starsThisWeek")
         if (
@@ -701,7 +713,7 @@ def _eligible(
         if _has_content(c)
         and _gem_has_traction(c)
         and _verdict_allowed(c)
-        and not _sexual_gem(c, evidence)
+        and not _breaks_a_hard_rule(c, evidence)
     ]
     return _repo_candidates(posts, evidence, featured, now), others
 
@@ -711,10 +723,10 @@ def _judge_key(candidate: dict) -> str:
     return _repo_key(candidate["post"]) or _url(candidate)
 
 
-def _worth_a_slot(candidate: dict, judged: Judged) -> bool:
+def _worth_a_slot(candidate: dict, evidence: dict, judged: Judged) -> bool:
     judgement = judged.get(_judge_key(candidate))
     if judgement is None:
-        return False
+        return _on_topic(candidate, evidence)
     # A video's stored text is a byline, too little to score its value on.
     if candidate["slot"] == "video":
         return judgement.relevant
@@ -727,7 +739,7 @@ def _judged_rank(candidate: dict, judged: Judged) -> float:
         "repo": candidate["evidence"].get("hypeScore"),
         "gem": candidate.get("rank"),
     }.get(candidate["slot"])
-    return value_judge.combined_score(judged[_judge_key(candidate)], hype or 0)
+    return value_judge.combined_score(judged.get(_judge_key(candidate)), hype or 0)
 
 
 def digest_candidates(
@@ -740,8 +752,8 @@ def digest_candidates(
     """Every item the digest may choose, so every item Grove describes; no I/O.
 
     ``judged`` holds the value judge's answers by ``_judge_key``: only items
-    worth a slot stay, and value leads each kind's order. None is a day without
-    the judge, when the word rule decides and each kind keeps its own order.
+    worth a slot stay, and value leads each kind's order. An item it could not
+    read is left to the word rule. None is a day without the judge, when the word rule decides and each kind keeps its own order.
 
     Up to 5 repos by hype score plus ``SPARE_CANDIDATES`` more, then per
     other kind, in slot order, up to its capacity plus ``SPARE_CANDIDATES`` items past its content,
@@ -756,7 +768,7 @@ def digest_candidates(
     else:
         repos, others = (
             sorted(
-                (c for c in kind if _worth_a_slot(c, judged)),
+                (c for c in kind if _worth_a_slot(c, evidence, judged)),
                 key=lambda c: -_judged_rank(c, judged),
             )
             for kind in (repos, others)
@@ -951,7 +963,10 @@ async def _gather_evidence(posts: list[dict], now: datetime) -> tuple[dict, bool
         timeout=_GITHUB_FETCH_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
         profiles = await asyncio.gather(
-            *(bounded(_repo_profile(client, key, url)) for key, url in repo_urls.items())
+            *(
+                bounded(_repo_profile(client, key, url))
+                for key, url in repo_urls.items()
+            )
         )
         story_evidence = await asyncio.gather(
             *(bounded(_own_story(post)) for post in stories.values())
@@ -1057,16 +1072,18 @@ async def _what_sources(
 
 async def _judge_pool(
     client: httpx.AsyncClient, candidates: list[dict], evidence: dict
-) -> Judged | None:
-    """The value judge's answers for every candidate, or None when it cannot say."""
+) -> tuple[Judged | None, dict[str, dict | None]]:
+    """(the value judge's answers or None when it cannot say, sources read)."""
     if not value_judge.is_on():
-        return None
+        return None, {}
     pool = {_judge_key(c): c for c in candidates}
     limit = asyncio.Semaphore(_EVIDENCE_CONCURRENCY)
 
-    async def entry(key: str, candidate: dict) -> dict:
+    async def read(candidate: dict) -> dict | None:
         async with limit:
-            sources = await _what_sources(client, candidate, evidence)
+            return await _what_sources(client, candidate, evidence)
+
+    def entry(key: str, candidate: dict, sources: dict | None) -> dict:
         project = candidate["post"].get("project", {})
         created = evidence.get(key, {}).get("createdAt")
         return {
@@ -1076,12 +1093,15 @@ async def _judge_pool(
             **(sources or {"text": plain_text(project.get("description"))}),
         }
 
+    sources = dict(zip(pool, await asyncio.gather(*map(read, pool.values()))))
     try:
-        entries = await asyncio.gather(*(entry(k, c) for k, c in pool.items()))
-        return await value_judge.judge(dict(zip(pool, entries)))
+        judged = await value_judge.judge(
+            {key: entry(key, c, sources[key]) for key, c in pool.items()}
+        )
     except value_judge.JudgeUnavailable as e:
         logger.warning("Value judge unavailable; the word rule decides: %s", e)
-        return None
+        return None, sources
+    return judged, sources
 
 
 def _source_texts(sources: dict) -> list[str]:
@@ -1225,11 +1245,22 @@ async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | 
         timeout=_GITHUB_FETCH_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
         repos, others = _eligible(posts, evidence, featured, now)
-        judged = await _judge_pool(client, repos + others, evidence)
+        judged, read = await _judge_pool(client, repos + others, evidence)
         candidates = digest_candidates(posts, evidence, featured, now, judged)
+        if judged and not any(
+            _meets_floor(c) or c["slot"] == "repo" for c in candidates
+        ):
+            logger.warning("Judge found nothing worth sending; the word rule decides")
+            judged = None
+            candidates = digest_candidates(posts, evidence, featured, now)
         if not candidates:
             return None
-        sources = [await _what_sources(client, c, evidence) for c in candidates]
+        sources = [
+            read[_judge_key(c)]
+            if _judge_key(c) in read
+            else await _what_sources(client, c, evidence)
+            for c in candidates
+        ]
 
     # Grove writes; it never chooses. A Grove outage costs the blurbs (the
     # post body stands in), its whats (the About line stands in) and so the
@@ -1283,9 +1314,10 @@ async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | 
             {
                 "url": _url(c),
                 "value": round(value_judge.value(judged[_judge_key(c)]), 2),
-                "reason": judged[_judge_key(c)].reason,
+                **asdict(judged[_judge_key(c)]),
             }
             for c in chosen
+            if _judge_key(c) in judged
         ]
         if judged is not None
         else [],

@@ -13,12 +13,12 @@ The hype score answers "what is getting stars?". The digest should answer "what 
 - **Code decides what scores mean:** value is `(2·useful + 2·new + tryable + substance) / 6`. An item is worth sending when it is relevant with a value of at least `MIN_VALUE`. Repos and gems rank by `value + HYPE_WEIGHT × hype score`, other kinds by value, items past their engagement floor first.
 - **Radar:** repos already sent or inside the cooldown are skipped first. The judge then reads the 150 strongest of the rest by hype, before the 10-post cap.
 - **Digest:** every candidate past the floors, memory, content and verdict rules is judged, in every slot. A video needs only to be relevant, since its stored text is a byline.
-- **Hard rules stay in code:** sexual content, awesome-* lists, the farm check, star and engagement floors, the 30-day memory. No judgement overrides them.
+- **Hard rules stay in code:** sexual content in every slot, awesome-* lists, the farm check, star and engagement floors, the 30-day memory. No judgement overrides them.
 - **Reddit:** a thread that links an article may take a slot once judged. Before, a thread needed 200 characters of its own text or a GitHub link, so news threads never qualified.
 - **Findarepo:** its public daily list (`findarepo.com/data/trending.json`) is a backup discovery route, mainly for fast risers over a year old. Only repo names are used, and every number is measured here. Failing, it costs nothing else.
-- **Failure:** with no `GEMINI_API_KEY`, or when Gemini judges under half of the items, the word rules and the old order decide and the digest still goes out. The digest stores `judged: false`.
+- **Failure:** with no `GEMINI_API_KEY`, when Gemini judges under half of the items within 180 seconds, or when it finds nothing worth sending, the word rules and the old order decide and the digest still goes out, stored with `judged: false`. An item Gemini cannot read is asked about once more alone, then left to the word rules at the lowest passing value.
 - **Untrusted text:** items are sent as JSON data under a system instruction that says so, the reply is schema-bound, and out-of-range scores are discarded.
-- **Reasons stay private:** scores and reasons are stored on the digest document beside `items`, because the public API serves `items` as stored.
+- **Reasons stay private:** scores and reasons are stored on the digest document beside `items`, because the public API serves `items` as stored. The Actions log is public too, so it carries scores and never reasons.
 
 ## Consequences
 

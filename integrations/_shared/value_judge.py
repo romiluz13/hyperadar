@@ -19,12 +19,16 @@ import httpx
 logger = logging.getLogger(__name__)
 
 MODEL = "gemini-4-hydrogen"
-_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+)
 _TIMEOUT_SECONDS = 90
 _BATCH_SIZE = 10
 _CONCURRENCY = 4
-_ATTEMPTS = 2
+# A normal 150-item day takes about 40 s. The digest job has 10 minutes in all.
+_DEADLINE_SECONDS = 180
 _RETRY_WAIT_SECONDS = 5
+_RETRY_WAIT_MAX_SECONDS = 60
 MIN_VALUE = 3.0
 HYPE_WEIGHT = 0.5
 _SCORES = ("useful", "new", "tryable", "substance")
@@ -98,9 +102,13 @@ def worth_sending(judgement: Judgement) -> bool:
     return judgement.relevant and value(judgement) >= MIN_VALUE
 
 
-def combined_score(judgement: Judgement, hype: float) -> float:
-    """What judged repos rank by: value first, then how hard they are rising."""
-    return value(judgement) + HYPE_WEIGHT * hype
+def combined_score(judgement: Judgement | None, hype: float) -> float:
+    """What a day's repos rank by: value first, then how hard they are rising.
+
+    An item the judge could not read counts as just worth sending.
+    """
+    worth = MIN_VALUE if judgement is None else value(judgement)
+    return worth + HYPE_WEIGHT * hype
 
 
 def is_on() -> bool:
@@ -158,45 +166,64 @@ async def _judge_batch(
     return judged
 
 
+def _wait_seconds(response: httpx.Response) -> float:
+    try:
+        asked = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return _RETRY_WAIT_SECONDS
+    return min(max(asked, 0), _RETRY_WAIT_MAX_SECONDS)
+
+
 async def judge(
     items: dict[str, dict], client: httpx.AsyncClient | None = None
 ) -> dict[str, Judgement]:
     """Judge each item from its sources, keyed as given.
 
-    An item Gemini skipped or garbled is asked about once more and then left
-    out. Raises ``JudgeUnavailable`` when the judge is off or more than half
-    of the items have no judgement, so an outage never reads as a bad day.
+    An item left without a judgement is asked about once more, alone, so one
+    blocked item cannot cost its batch; after a rate limit, or when no request
+    got through, the batches stay whole. What is still missing is left out,
+    for the caller's word rules. Raises ``JudgeUnavailable`` when the judge is
+    off or more than half of the items have no judgement by the deadline.
     """
-    if not _api_key():
+    if not is_on():
         raise JudgeUnavailable("GEMINI_API_KEY is not set")
     owns_client = client is None
     if client is None:
         client = httpx.AsyncClient()
     limit = asyncio.Semaphore(_CONCURRENCY)
+    judged: dict[str, Judgement] = {}
+    rate_limit_waits: list[float] = []
+    answered = False
 
-    async def ask(batch: list[tuple[str, dict]]) -> dict[str, Judgement]:
+    async def ask(batch: list[tuple[str, dict]]) -> None:
+        nonlocal answered
         async with limit:
             try:
-                return await _judge_batch(client, batch)
+                judged.update(await _judge_batch(client, batch))
+                answered = True
             except (httpx.HTTPError, LookupError, TypeError, ValueError) as e:
+                if isinstance(e, httpx.HTTPStatusError) and (
+                    e.response.status_code == 429
+                ):
+                    rate_limit_waits.append(_wait_seconds(e.response))
+                answered = answered or not isinstance(e, httpx.HTTPError)
                 # The type only: an HTTP error's text can carry the request.
                 logger.warning("value judge: a batch failed: %s", type(e).__name__)
-                return {}
 
-    judged: dict[str, Judgement] = {}
+    async def ask_all(waiting: list[tuple[str, dict]], size: int) -> None:
+        batches = (waiting[i : i + size] for i in range(0, len(waiting), size))
+        await asyncio.gather(*map(ask, batches))
+
     try:
-        for attempt in range(_ATTEMPTS):
-            waiting = [(key, src) for key, src in items.items() if key not in judged]
-            if not waiting:
-                break
-            if attempt:
-                await asyncio.sleep(_RETRY_WAIT_SECONDS)
-            batches = [
-                waiting[i : i + _BATCH_SIZE]
-                for i in range(0, len(waiting), _BATCH_SIZE)
-            ]
-            for part in await asyncio.gather(*map(ask, batches)):
-                judged.update(part)
+        async with asyncio.timeout(_DEADLINE_SECONDS):
+            await ask_all(list(items.items()), _BATCH_SIZE)
+            missing = [(key, src) for key, src in items.items() if key not in judged]
+            if missing:
+                whole = rate_limit_waits or not answered
+                await asyncio.sleep(max(rate_limit_waits, default=_RETRY_WAIT_SECONDS))
+                await ask_all(missing, _BATCH_SIZE if whole else 1)
+    except TimeoutError:
+        logger.warning("value judge: stopped at the %s s deadline", _DEADLINE_SECONDS)
     finally:
         if owns_client:
             await client.aclose()

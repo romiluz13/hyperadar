@@ -9,7 +9,12 @@ Keywords match whole words, so "Email" is not "ai".
 
 import re
 
-from _shared.scope_keywords import hn_on_topic, marked_sexual, scope_words
+from _shared.scope_keywords import (
+    hn_on_topic,
+    is_awesome_list,
+    marked_sexual,
+    scope_words,
+)
 
 OFF_SCOPE = "off-scope: no AI/dev-tools keyword in topics, description or README"
 
@@ -30,7 +35,7 @@ def hard_drop_reason(slug: str, description: str, topics: list[str]) -> str | No
     name = slug.rsplit("/", 1)[-1].lower()
     if marked_sexual(name, description, topics):
         return "sexual content"
-    if name == "awesome" or name.startswith("awesome-"):
+    if is_awesome_list(name):
         return "list: an awesome-* repo"
     return None
 

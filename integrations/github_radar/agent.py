@@ -86,8 +86,6 @@ class ScoredRepo:
 
     @property
     def rank(self) -> float:
-        if self.judgement is None:
-            return self.hype
         return value_judge.combined_score(self.judgement, self.hype)
 
 
@@ -133,13 +131,11 @@ async def _judged(
     repos: list[Repo],
     weeks: dict[str, StarsThisWeek],
     now: datetime,
-) -> dict[str, value_judge.Judgement]:
-    """The judge's view of the strongest ``JUDGE_POOL`` repos, by slug.
+) -> tuple[list[Repo], dict[str, value_judge.Judgement]]:
+    """(the strongest ``JUDGE_POOL`` repos, the judge's answers by slug).
 
-    Raises ``JudgeUnavailable`` when the judge is off or down.
+    Raises ``JudgeUnavailable`` when the judge is down.
     """
-    if not value_judge.is_on():
-        raise value_judge.JudgeUnavailable("GEMINI_API_KEY is not set")
     pool = []
     for repo in sorted(
         repos,
@@ -167,9 +163,10 @@ async def _judged(
         }
 
     texts = await asyncio.gather(*map(sources, pool))
-    return await value_judge.judge(
+    judged = await value_judge.judge(
         {repo.slug: text for repo, text in zip(pool, texts)}, client=client
     )
+    return pool, judged
 
 
 async def _choose(
@@ -178,21 +175,37 @@ async def _choose(
     weeks: dict[str, StarsThisWeek],
     now: datetime,
 ) -> tuple[list[Repo], dict[str, value_judge.Judgement]]:
-    """(repos worth posting, judgements); no judgements when the word rules chose."""
+    """(repos worth posting, judgements); no judgements when the word rules chose.
+
+    The word rules also decide for a repo the judge could not read, and for the
+    whole day when it finds nothing worth sending.
+    """
+    if not value_judge.is_on():
+        _log("judge off, using the word rules")
+        return await _keep_in_scope(client, repos), {}
     try:
-        judged = await _judged(client, repos, weeks, now)
+        pool, judged = await _judged(client, repos, weeks, now)
     except value_judge.JudgeUnavailable as e:
         _log(f"judge unavailable, using the word rules: {e}")
         return await _keep_in_scope(client, repos), {}
+    worth = {
+        s for s, judgement in judged.items() if value_judge.worth_sending(judgement)
+    }
+    if judged and not worth:
+        _log("judge found nothing worth sending, using the word rules")
+        return await _keep_in_scope(client, repos), {}
+    # The Actions log is public, so it carries the score and never the reason.
     for slug, judgement in judged.items():
-        if not value_judge.worth_sending(judgement):
-            _log(f"dropped {slug}: judge: {judgement.reason}")
-    kept = [
-        repo
-        for repo in repos
-        if repo.slug in judged and value_judge.worth_sending(judged[repo.slug])
-    ]
-    return kept, judged
+        if slug not in worth:
+            _log(
+                f"dropped {slug}: judged relevant={judgement.relevant} "
+                f"value={value_judge.value(judgement):.1f}"
+            )
+    unread = [repo for repo in pool if repo.slug not in judged]
+    if unread:
+        _log(f"not judged, using the word rules: {', '.join(r.slug for r in unread)}")
+    worth |= {repo.slug for repo in await _keep_in_scope(client, unread)}
+    return [repo for repo in pool if repo.slug in worth], judged
 
 
 def _hype(
@@ -400,9 +413,10 @@ async def _discover(
     if not rows and failed == SEARCH_COUNT:
         raise RuntimeError("every discovery route failed")
     repos = {repo.slug.lower(): repo for repo in searched}
-    listed = [row.slug for row in rows] + await findarepo_slugs(client)
-    missing = {slug.lower(): slug for slug in listed if slug.lower() not in repos}
-    trending = {slug.lower() for slug in listed}
+    missing = {
+        row.slug.lower(): row.slug for row in rows if row.slug.lower() not in repos
+    }
+    trending = {row.slug.lower() for row in rows}
     try:
         for repo in await enrich(client, list(missing.values())):
             # A renamed repo answers under a slug the page did not print.
@@ -412,7 +426,18 @@ async def _discover(
         if not repos:
             raise
         _log(f"trending repos skipped: {e}")
-    _log(f"discovered trending={len({r.slug.lower() for r in rows})} search={len(searched)}")
+    # Looked up apart from trending, so dead names here cannot cost those repos.
+    backup = await findarepo_slugs(client)
+    trending |= {slug.lower() for slug in backup}
+    try:
+        for repo in await enrich(client, [s for s in backup if s.lower() not in repos]):
+            trending.add(repo.slug.lower())
+            repos.setdefault(repo.slug.lower(), repo)
+    except EnrichmentFailed as e:
+        _log(f"findarepo repos skipped: {e}")
+    _log(
+        f"discovered trending={len({r.slug.lower() for r in rows})} search={len(searched)}"
+    )
     printed = {row.slug: row.window_stars for row in rows if row.window == "weekly"}
     return list(repos.values()), printed, trending
 

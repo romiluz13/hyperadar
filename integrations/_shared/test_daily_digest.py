@@ -423,8 +423,8 @@ class TestGenerateDailyDigest:
                 "rankScore": 78,
                 "signal": {"source": "github", "metric": "github_stars", "value": 4000},
                 "project": {
-                    "title": "awesome-repo",
-                    "url": "https://github.com/owner/awesome-repo",
+                    "title": "agent-repo",
+                    "url": "https://github.com/owner/agent-repo",
                     "kind": "repo",
                     "description": "An agent framework",
                     "momentumScore": 85,
@@ -446,7 +446,7 @@ class TestGenerateDailyDigest:
             },
         ]
         db = _FakeDatabase(sample_posts)
-        _fake_star_history(monkeypatch, {"owner/awesome-repo": 300})
+        _fake_star_history(monkeypatch, {"owner/agent-repo": 300})
 
         async def fake_call_grove(posts):
             return [
@@ -470,8 +470,8 @@ class TestGenerateDailyDigest:
         item = result["items"][0]
         assert item["rank"] == 1
         assert item["agentHandle"] == "@github-radar"
-        assert item["title"] == "awesome-repo"
-        assert item["url"] == "https://github.com/owner/awesome-repo"
+        assert item["title"] == "agent-repo"
+        assert item["url"] == "https://github.com/owner/agent-repo"
         assert item["kind"] == "repo"
         assert item["blurb"].startswith("300 GitHub stars in the last 7 days")
         assert item["score"] == 78
