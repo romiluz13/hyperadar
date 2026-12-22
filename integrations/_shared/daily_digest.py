@@ -1115,9 +1115,12 @@ def _choose_what(sources: dict | None, grove_what: object) -> tuple[str | None, 
     """(what, rejected): Grove's grounded sentence, else the About line, else None.
 
     The About line is the repo owner's own text, so one with a link or markup
-    stands in for nothing.
+    stands in for nothing. A thread linking a repo marked as sexual content gets
+    none either, which costs it its slot.
     """
-    if sources is None:
+    if sources is None or marked_sexual(
+        sources.get("title"), sources.get("about"), sources.get("topics")
+    ):
         return None, False
     accepted = grounded_what(grove_what, _source_texts(sources))
     if accepted:

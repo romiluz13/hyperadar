@@ -467,13 +467,33 @@ async def test_a_judged_day_whose_items_cannot_be_written_still_goes_out(
         _cleanup(db)
 
 
-@pytest.mark.parametrize("repo", ["acme/awesome-llm", "acme/nsfw-generator"])
-async def test_a_thread_linking_a_barred_repo_never_takes_a_slot(db, monkeypatch, repo):
+@pytest.mark.parametrize(
+    "repo, about, goes_out",
+    [
+        ("acme/imagegen", "Image generator", True),
+        ("acme/awesome-llm", "Image generator", False),
+        ("acme/nsfw-generator", "Image generator", False),
+        ("acme/imagegen", "NSFW image generator", False),
+    ],
+)
+async def test_a_thread_linking_a_barred_repo_never_takes_a_slot(
+    db, monkeypatch, repo, about, goes_out
+):
     _seed_news_thread(db, monkeypatch, f"https://github.com/{repo}")
+    text = NEWS_TITLE + ". It explains the policy and its effect on open work." * 5
+    db.posts.update_one(
+        {"project.title": NEWS_TITLE}, {"$set": {"project.bodyText": text}}
+    )
+
+    async def lookup(*_args, **_kwargs):
+        return {"description": about, "topics": []}
+
+    monkeypatch.setattr(daily_digest, "_fetch_github_repo", lookup)
     _judge_with(monkeypatch, {NEWS_TITLE: GREAT, "slottest": GREAT})
     try:
         result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
 
-        assert [item["title"] for item in result["items"]] == ["slottest"]
+        titles = [item["title"] for item in result["items"]]
+        assert (NEWS_TITLE in titles) is goes_out
     finally:
         _cleanup(db)
