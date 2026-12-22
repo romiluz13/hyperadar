@@ -64,10 +64,10 @@ def _no_live_github(monkeypatch):
 def _keep_every_post(monkeypatch, listed: list[dict]):
     """Item-text tests bypass slots: every listed post becomes an item, in order."""
 
-    def every_post(posts, evidence, featured, now):
+    def every_post(posts, evidence, featured, now, judged=None):
         return [{"post": post, "slot": None, "evidence": {}} for post in listed]
 
-    def keep_all(posts, evidence, featured, now, *, whats):
+    def keep_all(posts, evidence, featured, now, *, whats, judged=None):
         return {
             "chosen": every_post(posts, evidence, featured, now),
             "belowFloor": False,

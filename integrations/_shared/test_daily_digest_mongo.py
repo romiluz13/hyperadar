@@ -5,9 +5,12 @@ posts query, the 30-day memory and the ``digests`` upsert run on real queries.
 Grove and GitHub are faked. Runs only with ``MONGODB_URI`` set (conftest).
 """
 
+import json as jsonlib
 from datetime import datetime, timedelta, timezone
 
-from _shared import daily_digest, mongo
+import httpx
+
+from _shared import daily_digest, mongo, value_judge
 
 # Far from any other suite's posts, so the 24h window holds only these.
 NOW = datetime(2031, 1, 15, 8, 45, tzinfo=timezone.utc)
@@ -195,5 +198,186 @@ async def test_an_unfeatured_repo_competes_again_with_fresh_numbers(db, monkeypa
         assert repo["blurb"] == (
             "280 GitHub stars in the last 7 days (30 on the latest full day)."
         )
+    finally:
+        _cleanup(db)
+
+
+JUNK = {
+    "relevant": False,
+    "useful": 1,
+    "new": 1,
+    "tryable": 1,
+    "substance": 1,
+    "reason": "Not for AI builders.",
+}
+GREAT = {
+    "relevant": True,
+    "useful": 5,
+    "new": 5,
+    "tryable": 5,
+    "substance": 5,
+    "reason": "Worth trying today.",
+}
+
+
+def _judge_with(monkeypatch, scores: dict[str, dict] | None):
+    """Gemini at the network edge: scores by item title, or an outage for None."""
+
+    class Gemini:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def aclose(self):
+            pass
+
+        async def post(self, _url, json=None, **_kwargs):
+            request = httpx.Request("POST", "https://gemini.test")
+            if scores is None:
+                return httpx.Response(503, request=request)
+            entries = jsonlib.loads(json["contents"][0]["parts"][0]["text"])
+            rows = [
+                {"id": e["id"], **JUNK, **scores.get(e["title"], {})} for e in entries
+            ]
+            part = {"text": jsonlib.dumps(rows)}
+            body = {"candidates": [{"content": {"parts": [part]}}]}
+            return httpx.Response(200, json=body, request=request)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(value_judge, "_RETRY_WAIT_SECONDS", 0)
+    monkeypatch.setattr(httpx, "AsyncClient", Gemini)
+
+
+def _seed_two_more_repos(db, monkeypatch):
+    """A louder repo and one no AI word describes, beside the seeded ones."""
+    _seed(db, monkeypatch)
+    signal = {"source": "github", "metric": "github_stars", "value": 9000}
+    db.posts.insert_many(
+        [
+            _post("@github-radar", "repo", "https://github.com/acme/loud", signal),
+            _post("@hidden-gems", "repo", "https://github.com/acme/quiet", signal),
+        ]
+    )
+
+    async def fake_batch(slugs, now=None, client=None):
+        stars = {"acme/slot-test-repo": 280, "acme/loud": 9000, "acme/quiet": 150}
+        return {
+            slug: {"starsThisWeek": n, "starsToday": 30, "days": []}
+            for slug, n in stars.items()
+        }, {}
+
+    monkeypatch.setattr(daily_digest, "fetch_stars_this_week_batch", fake_batch)
+
+
+async def test_the_judge_leads_with_value_and_drops_what_is_not_worth_sending(
+    db, monkeypatch
+):
+    _seed_two_more_repos(db, monkeypatch)
+    fair = {**GREAT, "useful": 3, "new": 3, "tryable": 3, "substance": 3}
+    _judge_with(monkeypatch, {"quiet": GREAT, "loud": fair})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == ["quiet", "loud"]
+        assert result["judged"] is True
+        assert result["judgements"][0] == {
+            "url": "https://github.com/acme/quiet",
+            "value": 5.0,
+            "reason": "Worth trying today.",
+        }
+        # Items are served to the public as stored, so no reason goes in one.
+        assert "reason" not in result["items"][0]
+    finally:
+        _cleanup(db)
+
+
+async def test_a_judge_outage_still_sends_a_digest_by_the_word_rules(db, monkeypatch):
+    _seed_two_more_repos(db, monkeypatch)
+    _judge_with(monkeypatch, None)
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        titles = [item["title"] for item in result["items"]]
+        assert titles == ["loud", "slot-test-repo", "slottest"]
+        assert result["judged"] is False
+    finally:
+        _cleanup(db)
+
+
+async def test_a_relevant_video_needs_no_value_score(db, monkeypatch):
+    _seed(db, monkeypatch)
+    views = {"source": "youtube", "metric": "views", "value": 90_000}
+    db.posts.insert_many(
+        [
+            _post("@youtube-trends", "video", f"https://youtu.be/{name}", views)
+            for name in ("model-news", "cooking")
+        ]
+    )
+    _judge_with(monkeypatch, {"model-news": {"relevant": True}})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == ["model-news"]
+    finally:
+        _cleanup(db)
+
+
+NEWS_TITLE = "Lab will block pretraining research on its next model"
+
+
+def _seed_news_thread(db, monkeypatch, link: str):
+    _seed(db, monkeypatch)
+    votes = {"source": "reddit", "metric": "upvotes", "value": 319, "delta": 150}
+    post = _post(
+        "@reddit-pulse",
+        "thread",
+        "https://www.reddit.com/r/LocalLLaMA/comments/newstest",
+        votes,
+        title=NEWS_TITLE,
+        bodyText="",
+        contentHref=link,
+    )
+    db.posts.insert_one(post)
+
+    async def grove(entries):
+        return [{"id": e["id"], "what": e["title"]} for e in entries]
+
+    monkeypatch.setattr(daily_digest, "_call_grove", grove)
+
+
+async def test_a_judged_thread_linking_a_news_article_can_take_a_slot(db, monkeypatch):
+    _seed_news_thread(db, monkeypatch, "https://news.example.com/lab-blocks-research")
+    _judge_with(monkeypatch, {NEWS_TITLE: GREAT})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == [NEWS_TITLE]
+        assert result["items"][0]["what"] == NEWS_TITLE
+    finally:
+        _cleanup(db)
+
+
+async def test_an_image_thread_never_takes_a_slot(db, monkeypatch):
+    _seed_news_thread(db, monkeypatch, "https://i.redd.it/meme.png")
+    _judge_with(monkeypatch, {NEWS_TITLE: GREAT, "slottest": GREAT})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == ["slottest"]
+    finally:
+        _cleanup(db)
+
+
+async def test_without_the_judge_a_news_link_alone_is_not_enough(db, monkeypatch):
+    _seed_news_thread(db, monkeypatch, "https://news.example.com/lab-blocks-research")
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert NEWS_TITLE not in [item["title"] for item in result["items"]]
     finally:
         _cleanup(db)

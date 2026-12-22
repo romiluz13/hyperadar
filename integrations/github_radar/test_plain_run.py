@@ -7,6 +7,7 @@ empty About line and no README, so the scope filter drops it.
 
 import asyncio
 import base64
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -33,6 +34,16 @@ _PAGES = {
 # 16 daily, 13 more weekly, 17 more python, 13 more typescript.
 _FIXTURE_SLUGS = 59
 _FIXTURE_ROWS = 16 + 15 + 24 + 17
+_JUNK = {
+    "relevant": False,
+    "useful": 1,
+    "new": 1,
+    "tryable": 1,
+    "substance": 1,
+    "reason": "Not for AI builders.",
+}
+_GREAT = {"relevant": True, "useful": 5, "new": 5, "tryable": 5, "substance": 5}
+_FAIR = {"relevant": True, "useful": 3, "new": 3, "tryable": 3, "substance": 3}
 _SEARCH_URL = "https://api.github.com/search/repositories"
 # Ages 14-30, 31-60, 61-90, 91-180 and 181-365 days before _NOW, counted by hand.
 _AGE_WINDOWS = (
@@ -104,6 +115,21 @@ class _Site:
         self.looked_up: list[str] = []
         self.requested: list[str] = []
         self.rate_limit: _Response | Exception = _Response(404, {})
+        self.findarepo: list[str] | int = []
+        # Judge scores by slug; None answers as an outage.
+        self.scores: dict[str, dict] | None = None
+        self.judged: list[str] = []
+
+    def judge(self, payload):
+        if self.scores is None:
+            return _Response(503)
+        entries = json.loads(payload["contents"][0]["parts"][0]["text"])
+        self.judged += [e["title"] for e in entries]
+        rows = [
+            {"id": e["id"], **_JUNK, **self.scores.get(e["title"], {})} for e in entries
+        ]
+        part = {"text": json.dumps(rows)}
+        return _Response(payload={"candidates": [{"content": {"parts": [part]}}]})
 
     def answer(self, url, params):
         self.requested.append(f"{url} {params.get('query', '')}")
@@ -114,6 +140,10 @@ class _Site:
             if isinstance(self.rate_limit, Exception):
                 raise self.rate_limit
             return self.rate_limit
+        if url == "https://findarepo.com/data/trending.json":
+            if isinstance(self.findarepo, int):
+                return _Response(self.findarepo)
+            return _Response(payload={"items": [{"repo": r} for r in self.findarepo]})
         if url == _SEARCH_URL:
             self.searches.append(params)
             first = params["q"].split()[0]
@@ -220,6 +250,9 @@ def site(monkeypatch):
 
         async def get(self, url, params=None, **_kwargs):
             return site.answer(url, params or {})
+
+        async def post(self, _url, json=None, **_kwargs):
+            return site.judge(json)
 
     async def no_sleep(_seconds):
         pass
@@ -854,3 +887,92 @@ async def test_readmes_are_read_eight_at_once_and_repos_keep_their_order(
     ]
     assert most_at_once == 8
     assert asked_hn == slugs
+
+
+@pytest.fixture
+def judge_on(monkeypatch):
+    from _shared import value_judge
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(value_judge, "_RETRY_WAIT_SECONDS", 0)
+
+
+async def test_the_judge_decides_what_is_posted_and_value_can_beat_stars(
+    site, written, judge_on
+):
+    _trending_day(site)
+    # nginx has no AI keyword and Claude-BugHunter has the most stars.
+    site.scores = {"nginx/nginx": _GREAT, "elementalsouls/Claude-BugHunter": _FAIR}
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert [p["project"]["title"] for p in written] == [
+        "nginx/nginx",
+        "elementalsouls/Claude-BugHunter",
+    ]
+
+
+async def test_the_judge_cannot_override_the_hard_rules(site, written, judge_on):
+    _trending_day(site)
+    site.repos["nginx/nginx"]["topics"] = ["nsfw"]
+    site.repos["cursor/plugins"]["full_name"] = "cursor/awesome-plugins"
+    site.histories["cursor/awesome-plugins"] = site.histories["cursor/plugins"]
+    # last30days-skill took 5,000 of its 5,300 stars in one day.
+    names = ["nginx/nginx", "cursor/awesome-plugins", "mvanhorn/last30days-skill"]
+    site.scores = dict.fromkeys(names, _GREAT)
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert written == []
+    assert "nginx/nginx" not in site.judged
+    assert "cursor/awesome-plugins" not in site.judged
+
+
+async def test_a_repo_already_sent_is_not_judged_again(site, written, judge_on):
+    _trending_day(site)
+    site.scores = {"nginx/nginx": _GREAT, "firecrawl/firecrawl": _GREAT}
+
+    await agent.scan(_Db(featured=["https://github.com/nginx/nginx"]), now=_NOW)
+
+    assert [p["project"]["title"] for p in written] == ["firecrawl/firecrawl"]
+    assert "nginx/nginx" not in site.judged
+
+
+async def test_a_judge_outage_falls_back_to_the_word_rules(
+    site, written, judge_on, capsys
+):
+    _trending_day(site)
+    site.scores = None
+
+    await agent.scan(_Db(), now=_NOW)
+
+    titles = [p["project"]["title"] for p in written]
+    assert "elementalsouls/Claude-BugHunter" in titles
+    assert "nginx/nginx" not in titles
+    assert "judge unavailable" in capsys.readouterr().out
+
+
+async def test_findarepo_adds_a_repo_no_other_route_found(site, written):
+    site.findarepo = ["old/agent-tool", "not a slug"]
+    site.repos["old/agent-tool"] = _repo(
+        "old/agent-tool",
+        created="2023-01-01T00:00:00Z",
+        stars=90_000,
+        forks=900,
+        topics=["ai"],
+    )
+    site.histories["old/agent-tool"] = _history([400] * 7)
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert [p["project"]["title"] for p in written] == ["old/agent-tool"]
+    assert written[0]["signal"]["delta"] == 2800
+
+
+async def test_findarepo_failing_costs_nothing_else(site, written):
+    _trending_day(site)
+    site.findarepo = 500
+
+    await agent.scan(_Db(), now=_NOW)
+
+    assert written

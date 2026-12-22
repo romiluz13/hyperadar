@@ -1,0 +1,33 @@
+# ADR 0010: An AI judge decides what is worth sending
+
+**Date:** 2026-12-22
+**Status:** Accepted. Rom approved the plan on 2026-12-22. Supersedes "no LLM in selection" of ADR 0007, "Grove never chooses" of ADR 0008 for selection (Grove still only writes), and the scope rule of ADR 0009 while the judge is on.
+
+## Context
+
+The hype score answers "what is getting stars?". The digest should answer "what is worth knowing today?". On 2026-12-22 the keyword scope rule dropped openai/math, MiniMax-AI/MFlashKV and unclebob/ub-mode, whose About lines are empty, and career-ops for the word "interview". The day before, it had let an Xbox compatibility layer into the message because its README says "developer" and "SDK". No keyword list fixes both sides.
+
+## Decision
+
+- **Judge:** `_shared/value_judge.py` sends each item's own public text to `gemini-4-hydrogen` and gets back whether it is relevant, 1 to 5 for useful, new, tryable and substance, and a one-line reason. It never sees stars, points or votes.
+- **Code decides what scores mean:** value is `(2·useful + 2·new + tryable + substance) / 6`. An item is worth sending when it is relevant with a value of at least `MIN_VALUE`. Repos and gems rank by `value + HYPE_WEIGHT × hype score`, other kinds by value, items past their engagement floor first.
+- **Radar:** repos already sent or inside the cooldown are skipped first. The judge then reads the 150 strongest of the rest by hype, before the 10-post cap.
+- **Digest:** every candidate past the floors, memory, content and verdict rules is judged, in every slot. A video needs only to be relevant, since its stored text is a byline.
+- **Hard rules stay in code:** sexual content, awesome-* lists, the farm check, star and engagement floors, the 30-day memory. No judgement overrides them.
+- **Reddit:** a thread that links an article may take a slot once judged. Before, a thread needed 200 characters of its own text or a GitHub link, so news threads never qualified.
+- **Findarepo:** its public daily list (`findarepo.com/data/trending.json`) is a backup discovery route, mainly for fast risers over a year old. Only repo names are used, and every number is measured here. Failing, it costs nothing else.
+- **Failure:** with no `GEMINI_API_KEY`, or when Gemini judges under half of the items, the word rules and the old order decide and the digest still goes out. The digest stores `judged: false`.
+- **Untrusted text:** items are sent as JSON data under a system instruction that says so, the reply is schema-bound, and out-of-range scores are discarded.
+- **Reasons stay private:** scores and reasons are stored on the digest document beside `items`, because the public API serves `items` as stored.
+
+## Consequences
+
+- Selection is no longer fully reproducible. At temperature 0, repeat runs on 40 items gave the same relevance on 40 of 40 and on 39 of 40; a value can still move.
+- Two judgements of one repo on the same day (radar, then digest) can differ. The digest's stands.
+- Public project text goes to Google. Community messages never do: `@community-radar` is outside the daily digest.
+- Removing the secret switches the judge off without a release.
+
+## Known gaps
+
+- A thread that links an article is judged on its title and link; the article is not read.
+- Topics that appear across several sources are not grouped yet.

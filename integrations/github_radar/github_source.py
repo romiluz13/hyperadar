@@ -7,6 +7,7 @@ import base64
 import binascii
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -34,6 +35,10 @@ _FRESH_PER_QUERY = 100
 _AGE_WINDOWS = ((14, 30), (31, 60), (61, 90), (91, 180), (181, 365))
 SEARCH_COUNT = 1 + len(SEARCH_TOPICS) + len(_AGE_WINDOWS)
 _RETRY_AFTER_MAX_SECONDS = 30
+# findarepo's published daily list. Only the names are used: every number is
+# measured here.
+_FINDAREPO_URL = "https://findarepo.com/data/trending.json"
+_SLUG_RE = re.compile(r"[\w.-]+/[\w.-]+")
 
 
 class EnrichmentFailed(RuntimeError):
@@ -159,6 +164,22 @@ async def readme_excerpt(client: httpx.AsyncClient, slug: str) -> str:
         logging.warning("README for '%s' could not be read: %s", slug, e)
         return ""
     return content.decode("utf-8", errors="replace")[:_README_EXCERPT_CHARS]
+
+
+async def findarepo_slugs(client: httpx.AsyncClient) -> list[str]:
+    """The repos on findarepo's daily list; [] when it cannot say.
+
+    A backup route: it names fast risers over a year old, which the searches
+    do not cover. One try, since the other routes do not depend on it.
+    """
+    try:
+        response = await client.get(_FINDAREPO_URL)
+        response.raise_for_status()
+        slugs = [item["repo"] for item in response.json()["items"]]
+        return [slug for slug in slugs if _SLUG_RE.fullmatch(slug)]
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+        logging.warning("findarepo list unavailable: %r", e)
+        return []
 
 
 async def search_repos(
