@@ -179,10 +179,10 @@ async def judge(
 ) -> dict[str, Judgement]:
     """Judge each item from its sources, keyed as given.
 
-    An item left without a judgement is asked about once more, alone, so one
-    blocked item cannot cost its batch; after a rate limit, or when no request
-    got through, the batches stay whole. What is still missing is left out,
-    for the caller's word rules. Raises ``JudgeUnavailable`` when the judge is
+    An item left without a judgement is asked about once more: alone when
+    Gemini answered, so one blocked item cannot cost its batch, and with its
+    whole batch when the request itself failed. What is still missing is left
+    out, for the caller's word rules. Raises ``JudgeUnavailable`` when the judge is
     off or more than half of the items have no judgement by the deadline.
     """
     if not is_on():
@@ -192,36 +192,33 @@ async def judge(
         client = httpx.AsyncClient()
     limit = asyncio.Semaphore(_CONCURRENCY)
     judged: dict[str, Judgement] = {}
-    rate_limit_waits: list[float] = []
-    answered = False
+    waits: list[float] = []
+    again: list[list[tuple[str, dict]]] = []
 
     async def ask(batch: list[tuple[str, dict]]) -> None:
-        nonlocal answered
         async with limit:
             try:
                 judged.update(await _judge_batch(client, batch))
-                answered = True
             except (httpx.HTTPError, LookupError, TypeError, ValueError) as e:
-                if isinstance(e, httpx.HTTPStatusError) and (
-                    e.response.status_code == 429
-                ):
-                    rate_limit_waits.append(_wait_seconds(e.response))
-                answered = answered or not isinstance(e, httpx.HTTPError)
                 # The type only: an HTTP error's text can carry the request.
                 logger.warning("value judge: a batch failed: %s", type(e).__name__)
+                if isinstance(e, httpx.HTTPError):
+                    again.append(batch)
+                    if isinstance(e, httpx.HTTPStatusError):
+                        waits.append(_wait_seconds(e.response))
+                    return
+        again.extend([item] for item in batch if item[0] not in judged)
 
-    async def ask_all(waiting: list[tuple[str, dict]], size: int) -> None:
-        batches = (waiting[i : i + size] for i in range(0, len(waiting), size))
-        await asyncio.gather(*map(ask, batches))
-
+    waiting = list(items.items())
+    batches = [
+        waiting[i : i + _BATCH_SIZE] for i in range(0, len(waiting), _BATCH_SIZE)
+    ]
     try:
         async with asyncio.timeout(_DEADLINE_SECONDS):
-            await ask_all(list(items.items()), _BATCH_SIZE)
-            missing = [(key, src) for key, src in items.items() if key not in judged]
-            if missing:
-                whole = rate_limit_waits or not answered
-                await asyncio.sleep(max(rate_limit_waits, default=_RETRY_WAIT_SECONDS))
-                await ask_all(missing, _BATCH_SIZE if whole else 1)
+            await asyncio.gather(*map(ask, batches))
+            if again:
+                await asyncio.sleep(max(waits, default=_RETRY_WAIT_SECONDS))
+                await asyncio.gather(*map(ask, list(again)))
     except TimeoutError:
         logger.warning("value judge: stopped at the %s s deadline", _DEADLINE_SECONDS)
     finally:

@@ -9,6 +9,7 @@ import json as jsonlib
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
 from _shared import daily_digest, mongo, value_judge
 
@@ -443,5 +444,36 @@ async def test_no_judgement_overrides_the_hard_rules(db, monkeypatch):
         result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
 
         assert [item["title"] for item in result["items"]] == ["slot-test-repo"]
+    finally:
+        _cleanup(db)
+
+
+async def test_a_judged_day_whose_items_cannot_be_written_still_goes_out(
+    db, monkeypatch
+):
+    _seed_news_thread(db, monkeypatch, "https://news.example.com/lab-blocks-research")
+    _judge_with(monkeypatch, {NEWS_TITLE: GREAT})
+
+    async def grove_down(entries):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(daily_digest, "_call_grove", grove_down)
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == ["slot-test-repo"]
+        assert result["judged"] is False
+    finally:
+        _cleanup(db)
+
+
+@pytest.mark.parametrize("repo", ["acme/awesome-llm", "acme/nsfw-generator"])
+async def test_a_thread_linking_a_barred_repo_never_takes_a_slot(db, monkeypatch, repo):
+    _seed_news_thread(db, monkeypatch, f"https://github.com/{repo}")
+    _judge_with(monkeypatch, {NEWS_TITLE: GREAT, "slottest": GREAT})
+    try:
+        result = await daily_digest.generate_daily_digest(db=mongo._get_db(), now=NOW)
+
+        assert [item["title"] for item in result["items"]] == ["slottest"]
     finally:
         _cleanup(db)

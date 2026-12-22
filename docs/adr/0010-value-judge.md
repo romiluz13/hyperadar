@@ -16,7 +16,7 @@ The hype score answers "what is getting stars?". The digest should answer "what 
 - **Hard rules stay in code:** sexual content in every slot, awesome-* lists, the farm check, star and engagement floors, the 30-day memory. No judgement overrides them.
 - **Reddit:** a thread that links an article may take a slot once judged. Before, a thread needed 200 characters of its own text or a GitHub link, so news threads never qualified.
 - **Findarepo:** its public daily list (`findarepo.com/data/trending.json`) is a backup discovery route, mainly for fast risers over a year old. Only repo names are used, and every number is measured here. Failing, it costs nothing else.
-- **Failure:** with no `GEMINI_API_KEY`, when Gemini judges under half of the items within 180 seconds, or when it finds nothing worth sending, the word rules and the old order decide and the digest still goes out, stored with `judged: false`. An item Gemini cannot read is asked about once more alone, then left to the word rules at the lowest passing value.
+- **Failure:** with no `GEMINI_API_KEY`, when Gemini judges under half of the items within 180 seconds, or when nothing it chose can go out, the word rules and the old order decide and the digest still goes out, stored with `judged: false`. An item Gemini cannot read is asked about once more, then left to the word rules at the lowest passing value.
 - **Untrusted text:** items are sent as JSON data under a system instruction that says so, the reply is schema-bound, and out-of-range scores are discarded.
 - **Reasons stay private:** scores and reasons are stored on the digest document beside `items`, because the public API serves `items` as stored. The Actions log is public too, so it carries scores and never reasons.
 

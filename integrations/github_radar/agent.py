@@ -435,9 +435,7 @@ async def _discover(
             repos.setdefault(repo.slug.lower(), repo)
     except EnrichmentFailed as e:
         _log(f"findarepo repos skipped: {e}")
-    _log(
-        f"discovered trending={len({r.slug.lower() for r in rows})} search={len(searched)}"
-    )
+    _log(f"discovered trending={len({r.slug.lower() for r in rows})} search={len(searched)}")
     printed = {row.slug: row.window_stars for row in rows if row.window == "weekly"}
     return list(repos.values()), printed, trending
 

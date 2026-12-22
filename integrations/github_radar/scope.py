@@ -1,7 +1,8 @@
 """The scope filter: which trending repos are AI or developer tools (ADR 0007).
 
-These word rules decide only when the value judge is off or down (ADR 0010);
-``hard_drop_reason`` always applies. A repo stays when an AI/dev-tools keyword appears in its topics or About line,
+These word rules decide only when the value judge is off or down, finds nothing
+worth sending or could not read the repo (ADR 0010); ``hard_drop_reason``
+always applies. A repo stays when an AI/dev-tools keyword appears in its topics or About line,
 or two distinct ones in its README excerpt. Lists, courses and guides go even when they are
 about AI.
 Keywords match whole words, so "Email" is not "ai".

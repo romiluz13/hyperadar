@@ -20,8 +20,9 @@ rest still goes out, and the digest stores ``starHistoryFailed``.
 The value judge reads every candidate past those rules and decides which are
 relevant and worth sending; value then leads the order within each kind (ADR
 0010). It replaces only the topic word rule: floors, memory, content and sexual
-content stay in code. When it is off or down the word rule and the old order
-stand, and the digest stores ``judged: False``. Its scores and reasons are
+content stay in code. The word rule decides for an item it could not read. When
+it is off or down, or nothing it chose can go out, the word rule and the old
+order stand, and the digest stores ``judged: False``. Its scores and reasons are
 stored beside the items, since items are served to the public.
 
 Grove never chooses. In one call it writes a blurb for each candidate (the
@@ -459,8 +460,13 @@ def _gem_has_traction(candidate: dict) -> bool:
 
 
 def _breaks_a_hard_rule(candidate: dict, evidence: dict) -> bool:
-    """Sexual content or an awesome-* gem, which no judgement lets in."""
+    """Sexual content or an awesome-* list, which no judgement lets in."""
     post = candidate["post"]
+    linked = _slug_key(post.get("project", {}).get("contentHref") or "")
+    if linked:
+        name = linked.split("/")[-1]
+        if is_awesome_list(name) or marked_sexual(name, None, None):
+            return True
     if candidate["slot"] == "gem":
         key = _repo_key(post)
         return is_awesome_list(key.split("/")[-1]) or _marked_sexual(
@@ -963,10 +969,7 @@ async def _gather_evidence(posts: list[dict], now: datetime) -> tuple[dict, bool
         timeout=_GITHUB_FETCH_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
         profiles = await asyncio.gather(
-            *(
-                bounded(_repo_profile(client, key, url))
-                for key, url in repo_urls.items()
-            )
+            *(bounded(_repo_profile(client, key, url)) for key, url in repo_urls.items())
         )
         story_evidence = await asyncio.gather(
             *(bounded(_own_story(post)) for post in stories.values())
@@ -1199,6 +1202,37 @@ def _digest_item(
     }
 
 
+async def _write(candidates: list[dict], sources: list[dict | None]) -> dict:
+    """{url: (Grove's pick, what, whether it was rejected, sources)}.
+
+    Grove writes; it never chooses. A Grove outage costs the blurbs (the post
+    body stands in), its whats (the About line stands in) and so the Reddit and
+    HN items without one, never the digest.
+    """
+    if not candidates:
+        return {}
+    try:
+        entries = [
+            _grove_entry(i, candidate["post"], item_sources)
+            for i, (candidate, item_sources) in enumerate(zip(candidates, sources))
+        ]
+        picks = await _call_grove(entries)
+    except Exception as e:
+        logger.warning("Grove blurbs skipped: %s", e)
+        picks = []
+    by_id = {
+        pick["id"]: pick
+        for pick in picks
+        if isinstance(pick, dict) and isinstance(pick.get("id"), int)
+    }
+    written = {}
+    for i, (candidate, item_sources) in enumerate(zip(candidates, sources)):
+        pick = by_id.get(i, {})
+        what, rejected = _choose_what(item_sources, pick.get("what"))
+        written[_url(candidate)] = (pick, what, rejected, item_sources)
+    return written
+
+
 async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | None:
     """Generate and store the daily digest. Returns the stored digest doc or None.
 
@@ -1246,49 +1280,26 @@ async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | 
     ) as client:
         repos, others = _eligible(posts, evidence, featured, now)
         judged, read = await _judge_pool(client, repos + others, evidence)
-        candidates = digest_candidates(posts, evidence, featured, now, judged)
-        if judged and not any(
-            _meets_floor(c) or c["slot"] == "repo" for c in candidates
-        ):
-            logger.warning("Judge found nothing worth sending; the word rule decides")
+
+        async def compose(judged: Judged | None) -> tuple[dict, dict]:
+            candidates = digest_candidates(posts, evidence, featured, now, judged)
+            sources = [
+                read[_judge_key(c)]
+                if _judge_key(c) in read
+                else await _what_sources(client, c, evidence)
+                for c in candidates
+            ]
+            written = await _write(candidates, sources)
+            whats = {url: what for url, (_, what, _, _) in written.items()}
+            return written, compose_daily_digest(
+                posts, evidence, featured, now, whats=whats, judged=judged
+            )
+
+        written, composed = await compose(judged)
+        if judged is not None and not composed["chosen"]:
+            logger.warning("Nothing the judge chose can go out; the word rule decides")
             judged = None
-            candidates = digest_candidates(posts, evidence, featured, now)
-        if not candidates:
-            return None
-        sources = [
-            read[_judge_key(c)]
-            if _judge_key(c) in read
-            else await _what_sources(client, c, evidence)
-            for c in candidates
-        ]
-
-    # Grove writes; it never chooses. A Grove outage costs the blurbs (the
-    # post body stands in), its whats (the About line stands in) and so the
-    # Reddit and HN items without one, never the digest.
-    try:
-        entries = [
-            _grove_entry(i, candidate["post"], item_sources)
-            for i, (candidate, item_sources) in enumerate(zip(candidates, sources))
-        ]
-        picks = await _call_grove(entries)
-    except Exception as e:
-        logger.warning("Grove blurbs skipped: %s", e)
-        picks = []
-    by_id = {
-        pick["id"]: pick
-        for pick in picks
-        if isinstance(pick, dict) and isinstance(pick.get("id"), int)
-    }
-    written, whats = {}, {}
-    for i, (candidate, item_sources) in enumerate(zip(candidates, sources)):
-        pick = by_id.get(i, {})
-        what, rejected = _choose_what(item_sources, pick.get("what"))
-        written[_url(candidate)] = (pick, what, rejected, item_sources)
-        whats[_url(candidate)] = what
-
-    composed = compose_daily_digest(
-        posts, evidence, featured, now, whats=whats, judged=judged
-    )
+            written, composed = await compose(None)
     chosen = composed["chosen"]
     if not chosen:
         return None
