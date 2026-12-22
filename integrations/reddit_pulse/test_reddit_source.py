@@ -474,19 +474,38 @@ async def test_fetch_tolerates_up_to_half_the_subreddits_failing():
 
 
 @pytest.mark.asyncio
-async def test_fetch_raises_when_over_half_the_subreddits_fail():
+async def test_posts_that_were_read_survive_most_subreddits_failing():
     source = load_source()
     total = len(source.SUBREDDITS)
     over_half = total // 2 + 1
 
-    with pytest.raises(
-        RuntimeError, match=f"Reddit source down: {over_half} of {total}.*timeout"
-    ):
-        await source.fetch_reddit_candidates(
-            max_results=10,
-            db=FakeDb(url_to_post={}),
-            client=_failing_some(source, over_half),
-        )
+    candidates = await source.fetch_reddit_candidates(
+        max_results=10,
+        db=FakeDb(url_to_post={}),
+        client=_failing_some(source, over_half),
+    )
+
+    assert [c["url"] for c in candidates] == [
+        "https://www.reddit.com/r/LocalLLaMA/comments/ok"
+    ]
+    assert f"{over_half} of {total}" in source.source_alerts[0]
+
+
+@pytest.mark.parametrize("alerts, exits", [(["11 of 19 failed"], True), ([], False)])
+def test_a_mostly_blocked_run_still_ends_as_a_failure(monkeypatch, alerts, exits):
+    import main
+
+    async def run_agent(*_args):
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "run_agent", run_agent)
+    monkeypatch.setattr(main, "source_alerts", alerts, raising=False)
+
+    if exits:
+        with pytest.raises(SystemExit):
+            main.main()
+    else:
+        main.main()
 
 
 @pytest.mark.asyncio

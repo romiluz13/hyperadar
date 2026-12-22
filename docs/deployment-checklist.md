@@ -32,6 +32,7 @@
       Optional `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` override the `GROVE_*` trio: set all three or none (any
       OpenAI-compatible provider; Gemini: `https://generativelanguage.googleapis.com/v1beta/openai`).
       Delete them to return to Grove.
+      Optional `GEMINI_API_KEY` switches the value judge on (ADR 0010); delete it to return to the word rules.
 - [ ] Configure the agent-specific GitHub Actions secrets: `MONID_API_KEY`
       (reddit-pulse; free TinyFish fetch, see ADR 0006), `YOUTUBE_API_KEY` (youtube-trends — a Google API key for
       the YouTube Data API v3; without it the YouTube agent cannot fetch

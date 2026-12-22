@@ -1,7 +1,7 @@
 # ADR 0008: The daily digest is composed by slots, not one cross-kind score
 
 **Date:** 2026-11-26
-**Status:** Accepted. Grilled plan, `.scratch/hyperadar-refactor/spec.md`. Superseded in part by ADR 0009.
+**Status:** Accepted. Grilled plan, `.scratch/hyperadar-refactor/spec.md`. Superseded in part by ADR 0009. Selection superseded in part by ADR 0010.
 
 ## Context
 

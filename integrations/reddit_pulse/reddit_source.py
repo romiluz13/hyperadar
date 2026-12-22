@@ -337,6 +337,10 @@ async def _monid_free_fetch(client: httpx.AsyncClient, urls: list[str]) -> dict:
     return {"results": output.get("results") or [], "errors": output.get("errors") or []}
 
 
+# Why the last fetch was degraded; main.py fails the run on it after publishing.
+source_alerts: list[str] = []
+
+
 async def _fetch_all_subreddits(
     client: httpx.AsyncClient,
 ) -> tuple[list[dict], list[str], set[str]]:
@@ -415,14 +419,18 @@ async def fetch_reddit_candidates(
         logging.warning("reddit_source fetch failed: %s", failure)
 
     # Over half the subreddits failing (an exhausted allowance, a changed
-    # markup, a source losing its reach) is not a quiet day: fail the run so the
-    # refresh alert fires.
+    # markup, a source losing its reach) is not a quiet day: the run ends as a
+    # failure so the refresh alert fires, after the posts that were read go out.
+    source_alerts.clear()
     failed = len(SUBREDDITS) - len(read)
     if failed * 2 > len(SUBREDDITS):
-        raise RuntimeError(
+        alert = (
             f"Reddit source down: {failed} of {len(SUBREDDITS)} subreddit fetches "
             f"failed; last error: {failures[-1] if failures else 'Monid returned no page'}"
         )
+        if not read:
+            raise RuntimeError(alert)
+        source_alerts.append(alert)
 
     # Deduplicate by URL
     seen = set()

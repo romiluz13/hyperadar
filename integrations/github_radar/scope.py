@@ -1,6 +1,8 @@
 """The scope filter: which trending repos are AI or developer tools (ADR 0007).
 
-A repo stays when an AI/dev-tools keyword appears in its topics or About line,
+These word rules decide only when the value judge is off or down, finds nothing
+worth sending or could not read the repo (ADR 0010); ``hard_drop_reason``
+always applies. A repo stays when an AI/dev-tools keyword appears in its topics or About line,
 or two distinct ones in its README excerpt. Lists, courses and guides go even when they are
 about AI.
 Keywords match whole words, so "Email" is not "ai".
@@ -8,7 +10,12 @@ Keywords match whole words, so "Email" is not "ai".
 
 import re
 
-from _shared.scope_keywords import hn_on_topic, marked_sexual, scope_words
+from _shared.scope_keywords import (
+    hn_on_topic,
+    is_awesome_list,
+    marked_sexual,
+    scope_words,
+)
 
 OFF_SCOPE = "off-scope: no AI/dev-tools keyword in topics, description or README"
 
@@ -24,6 +31,16 @@ _COURSE_RE = re.compile(
 )
 
 
+def hard_drop_reason(slug: str, description: str, topics: list[str]) -> str | None:
+    """The rules no judgement overrides: sexual content and awesome-* lists."""
+    name = slug.rsplit("/", 1)[-1].lower()
+    if marked_sexual(name, description, topics):
+        return "sexual content"
+    if is_awesome_list(name):
+        return "list: an awesome-* repo"
+    return None
+
+
 def drop_reason(
     slug: str, description: str, topics: list[str], readme: str = ""
 ) -> str | None:
@@ -33,11 +50,10 @@ def drop_reason(
     Returns ``OFF_SCOPE`` when no keyword matched, so a caller that has not
     read the README yet can read it and ask again.
     """
+    hard = hard_drop_reason(slug, description, topics)
+    if hard:
+        return hard
     name = slug.rsplit("/", 1)[-1].lower()
-    if marked_sexual(name, description, topics):
-        return "sexual content"
-    if name == "awesome" or name.startswith("awesome-"):
-        return "list: an awesome-* repo"
     about = " ".join([scope_words(description), *map(scope_words, topics)])
     course = _COURSE_RE.search(f"{scope_words(name)} {about}")
     if course:

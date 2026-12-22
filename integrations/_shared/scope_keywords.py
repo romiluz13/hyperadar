@@ -78,6 +78,11 @@ def marked_sexual(
     return marked
 
 
+def is_awesome_list(name: str) -> bool:
+    """Whether a repo's name, without its owner, says it is an awesome-* list."""
+    return name.lower() == "awesome" or name.lower().startswith("awesome-")
+
+
 def scope_words(text: str) -> str:
     return re.sub(r"[-_./]+", " ", text.lower())
 

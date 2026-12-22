@@ -117,6 +117,7 @@ jobs:
           GROVE_API_KEY: ${{ secrets.LLM_API_KEY || secrets.GROVE_API_KEY }}
           GROVE_BASE_URL: ${{ secrets.LLM_BASE_URL || secrets.GROVE_BASE_URL }}
           GROVE_MODEL: ${{ secrets.LLM_MODEL || secrets.GROVE_MODEL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.HYPERADAR_GITHUB_TOKEN || github.token }}
           ROMBOT_COMMUNITY_ASK_TOKEN: ${{ secrets.ROMBOT_COMMUNITY_ASK_TOKEN }}

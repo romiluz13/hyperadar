@@ -1,4 +1,4 @@
-"""Daily digest — up to 10 items, composed by slots (ADR 0008, ADR 0009).
+"""Daily digest — up to 10 items, composed by slots (ADR 0008, 0009, 0010).
 
 Queries MongoDB for external agent posts from the last 24h, plus unfeatured
 repo posts from the last 7 days with today's star numbers, skips anything featured in the last
@@ -16,6 +16,14 @@ non-repo post whose verdict is in ``NON_REPO_EXCLUDED_VERDICTS`` never takes a
 slot. A Show HN post, and a repo github_radar did not post, must pass
 ``scope_keywords.hn_on_topic``. When star history fails, no repo qualifies, the
 rest still goes out, and the digest stores ``starHistoryFailed``.
+
+The value judge reads every candidate past those rules and decides which are
+relevant and worth sending; value then leads the order within each kind (ADR
+0010). It replaces only the topic word rule: floors, memory, content and sexual
+content stay in code. The word rule decides for an item it could not read. When
+it is off or down, or nothing it chose can go out, the word rule and the old
+order stand, and the digest stores ``judged: False``. Its scores and reasons are
+stored beside the items, since items are served to the public.
 
 Grove never chooses. In one call it writes a blurb for each candidate (the
 repos and items up to ``SPARE_CANDIDATES`` past each slot's capacity) and a
@@ -39,6 +47,7 @@ import logging
 import os
 import re
 import sys
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -46,6 +55,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from _shared import value_judge  # noqa: E402
 from _shared.agent_catalog import AGENT_CATALOG  # noqa: E402
 from _shared.engagement import (  # noqa: E402
     fetch_hn_engagement,
@@ -62,7 +72,11 @@ from _shared.item_text import (  # noqa: E402
     safe_blurb,
     topic_emoji,
 )
-from _shared.scope_keywords import hn_on_topic, marked_sexual  # noqa: E402
+from _shared.scope_keywords import (  # noqa: E402
+    hn_on_topic,
+    is_awesome_list,
+    marked_sexual,
+)
 from _shared.star_history import (  # noqa: E402
     StarHistoryBatchFailed,
     fetch_stars_this_week_batch,
@@ -125,6 +139,7 @@ _CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
 _MD_IMAGE = re.compile(r"!\[[^\[\]]*\]\([^()]*\)")
 _MD_LINK = re.compile(r"\[([^\[\]]*)\]\([^()]*\)")
 _URL = re.compile(r"https?://\S+")
+Judged = dict[str, value_judge.Judgement]
 # Only the all-languages pages rank a repo among all of trending.
 _TRENDING_PAGES = {"all/daily": "daily", "all/weekly": "weekly"}
 
@@ -397,17 +412,34 @@ def _linked_repo(post: dict) -> str | None:
     return _slug_key(link) if _is_github_repo(link) else None
 
 
+def _links_an_article(post: dict) -> bool:
+    """A Reddit thread whose content is a page elsewhere, such as a news story."""
+    link = post.get("project", {}).get("contentHref") or ""
+    host = _host(link)
+    return bool(host) and not (host == "reddit.com" or host.endswith(".reddit.com"))
+
+
+def _tells_enough(post: dict) -> bool:
+    """A Reddit thread has its own text or a repo to describe it."""
+    project = post.get("project", {})
+    return len(
+        plain_text(project.get("bodyText"))
+    ) >= REDDIT_MIN_BODY_CHARS or _is_github_repo(project.get("contentHref") or "")
+
+
 def _has_content(candidate: dict) -> bool:
-    """The content rule: what the item would say beyond its title."""
+    """The content rule: what the item would say beyond its title.
+
+    A thread that only links an article passes here; ``_on_topic`` drops it
+    when no judge read it.
+    """
     post, slot = candidate["post"], candidate["slot"]
     project = post.get("project", {})
     if slot == "reddit":
         link = project.get("contentHref") or ""
         if _is_reddit_media(link):
             return False
-        return len(plain_text(project.get("bodyText"))) >= REDDIT_MIN_BODY_CHARS or (
-            _is_github_repo(link)
-        )
+        return _tells_enough(post) or _links_an_article(post)
     if slot == "hn":
         return len(plain_text(project.get("storyText"))) >= HN_MIN_STORY_CHARS
     if slot == "video":
@@ -427,13 +459,36 @@ def _gem_has_traction(candidate: dict) -> bool:
     return stars is not None and stars >= DAILY_DIGEST_GEM_MIN_STARS_THIS_WEEK
 
 
+def _breaks_a_hard_rule(candidate: dict, evidence: dict) -> bool:
+    """Sexual content or an awesome-* list, which no judgement lets in."""
+    post = candidate["post"]
+    linked = _slug_key(post.get("project", {}).get("contentHref") or "")
+    if linked:
+        name = linked.split("/")[-1]
+        if is_awesome_list(name) or marked_sexual(name, None, None):
+            return True
+    if candidate["slot"] == "gem":
+        key = _repo_key(post)
+        return is_awesome_list(key.split("/")[-1]) or _marked_sexual(
+            key, evidence.get(key, {}), [post]
+        )
+    project = post.get("project", {})
+    return marked_sexual(project.get("title"), project.get("description"), None)
+
+
 def _on_topic(candidate: dict, evidence: dict) -> bool:
-    """A Show HN post or a gem is about AI or dev tools; Reddit and video sources are scoped."""
+    """The word rule: a repo, gem or Show HN post is about AI or dev tools.
+
+    Reddit and video sources are scoped, but a thread that only links an
+    article needs the judge.
+    """
+    if candidate["slot"] == "reddit":
+        return _tells_enough(candidate["post"])
+    if candidate["slot"] == "repo":
+        return candidate["inScope"]
     if candidate["slot"] == "gem":
         post = candidate["post"]
-        key = _repo_key(post)
-        found = evidence.get(key, {})
-        return not _marked_sexual(key, found, [post]) and _repo_in_scope([post], found)
+        return _repo_in_scope([post], evidence.get(_repo_key(post), {}))
     if candidate["slot"] != "hn":
         return True
     project = candidate["post"].get("project", {})
@@ -505,10 +560,10 @@ def _repo_candidates(
     """Qualifying repos, strongest hype score first.
 
     Every repo post (trending, search, hidden gems, a GitHub-linked Show HN)
-    joins one pool keyed by repo. A repo qualifies when it is in scope, outside
-    the 30-day memory, with ``starsThisWeek`` of at least
+    joins one pool keyed by repo. A repo qualifies when it is outside the
+    30-day memory, with ``starsThisWeek`` of at least
     ``DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK``; unknown star history never
-    qualifies. A linked Show HN post's points become the repo's HN points,
+    qualifies. ``inScope`` is the word rule's answer. A linked Show HN post's points become the repo's HN points,
     over any other story found for it.
     """
     featured_repos = {_slug_key(url) for url in featured} - {None}
@@ -522,13 +577,14 @@ def _repo_candidates(
         if key in featured_repos:
             continue
         found = evidence.get(key, {})
-        if _marked_sexual(key, found, repo_posts):
+        if is_awesome_list(key.split("/")[-1]) or _marked_sexual(
+            key, found, repo_posts
+        ):
             continue
         stars_this_week = found.get("starsThisWeek")
         if (
             stars_this_week is None
             or stars_this_week < DAILY_DIGEST_REPO_MIN_STARS_THIS_WEEK
-            or not _repo_in_scope(repo_posts, found)
         ):
             continue
         show_hn = [p for p in repo_posts if _metric(p) == "hn_points"]
@@ -558,6 +614,7 @@ def _repo_candidates(
             {
                 "post": post,
                 "slot": "repo",
+                "inScope": _repo_in_scope(repo_posts, found),
                 "evidence": {
                     "starsThisWeek": stars_this_week,
                     "starsToday": found.get("starsToday"),
@@ -652,10 +709,57 @@ def _described(candidate: dict, whats: dict[str, str | None]) -> bool:
     return candidate["slot"] not in _DESCRIBED_SLOTS or bool(whats.get(_url(candidate)))
 
 
-def digest_candidates(
+def _eligible(
     posts: list[dict], evidence: dict, featured: set[str], now: datetime
+) -> tuple[list[dict], list[dict]]:
+    """(repos, others) past every rule but the topic one, so what is judged."""
+    others = [
+        c
+        for c in _other_candidates(posts, evidence, featured, now)
+        if _has_content(c)
+        and _gem_has_traction(c)
+        and _verdict_allowed(c)
+        and not _breaks_a_hard_rule(c, evidence)
+    ]
+    return _repo_candidates(posts, evidence, featured, now), others
+
+
+def _judge_key(candidate: dict) -> str:
+    """One repo, one judgement, whichever post or slot it came in."""
+    return _repo_key(candidate["post"]) or _url(candidate)
+
+
+def _worth_a_slot(candidate: dict, evidence: dict, judged: Judged) -> bool:
+    judgement = judged.get(_judge_key(candidate))
+    if judgement is None:
+        return _on_topic(candidate, evidence)
+    # A video's stored text is a byline, too little to score its value on.
+    if candidate["slot"] == "video":
+        return judgement.relevant
+    return value_judge.worth_sending(judgement)
+
+
+def _judged_rank(candidate: dict, judged: Judged) -> float:
+    """Value and hype for a repo or gem, value alone for the rest."""
+    hype = {
+        "repo": candidate["evidence"].get("hypeScore"),
+        "gem": candidate.get("rank"),
+    }.get(candidate["slot"])
+    return value_judge.combined_score(judged.get(_judge_key(candidate)), hype or 0)
+
+
+def digest_candidates(
+    posts: list[dict],
+    evidence: dict,
+    featured: set[str],
+    now: datetime,
+    judged: Judged | None = None,
 ) -> list[dict]:
     """Every item the digest may choose, so every item Grove describes; no I/O.
+
+    ``judged`` holds the value judge's answers by ``_judge_key``: only items
+    worth a slot stay, and value leads each kind's order. An item it could not
+    read is left to the word rule. None is a day without the judge, when the word rule decides and each kind keeps its own order.
 
     Up to 5 repos by hype score plus ``SPARE_CANDIDATES`` more, then per
     other kind, in slot order, up to its capacity plus ``SPARE_CANDIDATES`` items past its content,
@@ -663,18 +767,24 @@ def digest_candidates(
     rest, each group by the kind's own ranking. A gem already among the repos
     is not a gem candidate.
     """
-    chosen = _repo_candidates(posts, evidence, featured, now)[
-        : DAILY_DIGEST_MAX_REPOS + SPARE_CANDIDATES
-    ]
+    repos, others = _eligible(posts, evidence, featured, now)
+    if judged is None:
+        repos = [c for c in repos if _on_topic(c, evidence)]
+        others = [c for c in others if _on_topic(c, evidence)]
+    else:
+        repos, others = (
+            sorted(
+                (c for c in kind if _worth_a_slot(c, evidence, judged)),
+                key=lambda c: -_judged_rank(c, judged),
+            )
+            for kind in (repos, others)
+        )
+    chosen = repos[: DAILY_DIGEST_MAX_REPOS + SPARE_CANDIDATES]
     leading = {_repo_key(c["post"]) for c in chosen[:DAILY_DIGEST_MAX_REPOS]}
     gated = [
         c
-        for c in _other_candidates(posts, evidence, featured, now)
-        if _has_content(c)
-        and _gem_has_traction(c)
-        and _verdict_allowed(c)
-        and _on_topic(c, evidence)
-        and not (c["slot"] == "gem" and _repo_key(c["post"]) in leading)
+        for c in others
+        if not (c["slot"] == "gem" and _repo_key(c["post"]) in leading)
     ]
     for slot, capacity in _SLOT_CAPACITY.items():
         kind = [c for c in gated if c["slot"] == slot]
@@ -695,6 +805,7 @@ def compose_daily_digest(
     now: datetime,
     *,
     whats: dict[str, str | None],
+    judged: Judged | None = None,
 ) -> dict:
     """Choose the digest's items by slot (ADR 0008); no I/O.
 
@@ -715,7 +826,7 @@ def compose_daily_digest(
     Returns ``{"chosen": [{"post", "slot", "evidence"}, ...], "belowFloor"}``
     in message order.
     """
-    candidates = digest_candidates(posts, evidence, featured, now)
+    candidates = digest_candidates(posts, evidence, featured, now, judged)
     repos = [c for c in candidates if c["slot"] == "repo" and _described(c, whats)]
     chosen = repos[:DAILY_DIGEST_MAX_REPOS]
     leading = {_repo_key(c["post"]) for c in chosen}
@@ -957,7 +1068,43 @@ async def _what_sources(
     )
     if len(text) >= minimum:
         return {**(linked or {}), "title": project.get("title", ""), "text": text}
+    if linked is None and _other_slot(post) == "reddit" and _links_an_article(post):
+        return {"title": project.get("title", ""), "link": link}
     return linked
+
+
+async def _judge_pool(
+    client: httpx.AsyncClient, candidates: list[dict], evidence: dict
+) -> tuple[Judged | None, dict[str, dict | None]]:
+    """(the value judge's answers or None when it cannot say, sources read)."""
+    if not value_judge.is_on():
+        return None, {}
+    pool = {_judge_key(c): c for c in candidates}
+    limit = asyncio.Semaphore(_EVIDENCE_CONCURRENCY)
+
+    async def read(candidate: dict) -> dict | None:
+        async with limit:
+            return await _what_sources(client, candidate, evidence)
+
+    def entry(key: str, candidate: dict, sources: dict | None) -> dict:
+        project = candidate["post"].get("project", {})
+        created = evidence.get(key, {}).get("createdAt")
+        return {
+            "title": project.get("title", ""),
+            "kind": candidate["slot"],
+            **({"created": created.date().isoformat()} if created else {}),
+            **(sources or {"text": plain_text(project.get("description"))}),
+        }
+
+    sources = dict(zip(pool, await asyncio.gather(*map(read, pool.values()))))
+    try:
+        judged = await value_judge.judge(
+            {key: entry(key, c, sources[key]) for key, c in pool.items()}
+        )
+    except value_judge.JudgeUnavailable as e:
+        logger.warning("Value judge unavailable; the word rule decides: %s", e)
+        return None, sources
+    return judged, sources
 
 
 def _source_texts(sources: dict) -> list[str]:
@@ -968,9 +1115,12 @@ def _choose_what(sources: dict | None, grove_what: object) -> tuple[str | None, 
     """(what, rejected): Grove's grounded sentence, else the About line, else None.
 
     The About line is the repo owner's own text, so one with a link or markup
-    stands in for nothing.
+    stands in for nothing. A thread linking a repo marked as sexual content gets
+    none either, which costs it its slot.
     """
-    if sources is None:
+    if sources is None or marked_sexual(
+        sources.get("title"), sources.get("about"), sources.get("topics")
+    ):
         return None, False
     accepted = grounded_what(grove_what, _source_texts(sources))
     if accepted:
@@ -1055,6 +1205,37 @@ def _digest_item(
     }
 
 
+async def _write(candidates: list[dict], sources: list[dict | None]) -> dict:
+    """{url: (Grove's pick, what, whether it was rejected, sources)}.
+
+    Grove writes; it never chooses. A Grove outage costs the blurbs (the post
+    body stands in), its whats (the About line stands in) and so the Reddit and
+    HN items without one, never the digest.
+    """
+    if not candidates:
+        return {}
+    try:
+        entries = [
+            _grove_entry(i, candidate["post"], item_sources)
+            for i, (candidate, item_sources) in enumerate(zip(candidates, sources))
+        ]
+        picks = await _call_grove(entries)
+    except Exception as e:
+        logger.warning("Grove blurbs skipped: %s", e)
+        picks = []
+    by_id = {
+        pick["id"]: pick
+        for pick in picks
+        if isinstance(pick, dict) and isinstance(pick.get("id"), int)
+    }
+    written = {}
+    for i, (candidate, item_sources) in enumerate(zip(candidates, sources)):
+        pick = by_id.get(i, {})
+        what, rejected = _choose_what(item_sources, pick.get("what"))
+        written[_url(candidate)] = (pick, what, rejected, item_sources)
+    return written
+
+
 async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | None:
     """Generate and store the daily digest. Returns the stored digest doc or None.
 
@@ -1097,39 +1278,31 @@ async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | 
     # Every candidate is described before any slot is filled, in one Grove
     # call, so a Reddit or HN item whose `what` fails frees its slot for the
     # next of its kind.
-    candidates = digest_candidates(posts, evidence, featured, now)
-    if not candidates:
-        return None
     async with httpx.AsyncClient(
         timeout=_GITHUB_FETCH_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
-        sources = [await _what_sources(client, c, evidence) for c in candidates]
+        repos, others = _eligible(posts, evidence, featured, now)
+        judged, read = await _judge_pool(client, repos + others, evidence)
 
-    # Grove writes; it never chooses. A Grove outage costs the blurbs (the
-    # post body stands in), its whats (the About line stands in) and so the
-    # Reddit and HN items without one, never the digest.
-    try:
-        entries = [
-            _grove_entry(i, candidate["post"], item_sources)
-            for i, (candidate, item_sources) in enumerate(zip(candidates, sources))
-        ]
-        picks = await _call_grove(entries)
-    except Exception as e:
-        logger.warning("Grove blurbs skipped: %s", e)
-        picks = []
-    by_id = {
-        pick["id"]: pick
-        for pick in picks
-        if isinstance(pick, dict) and isinstance(pick.get("id"), int)
-    }
-    written, whats = {}, {}
-    for i, (candidate, item_sources) in enumerate(zip(candidates, sources)):
-        pick = by_id.get(i, {})
-        what, rejected = _choose_what(item_sources, pick.get("what"))
-        written[_url(candidate)] = (pick, what, rejected, item_sources)
-        whats[_url(candidate)] = what
+        async def compose(judged: Judged | None) -> tuple[dict, dict]:
+            candidates = digest_candidates(posts, evidence, featured, now, judged)
+            sources = [
+                read[_judge_key(c)]
+                if _judge_key(c) in read
+                else await _what_sources(client, c, evidence)
+                for c in candidates
+            ]
+            written = await _write(candidates, sources)
+            whats = {url: what for url, (_, what, _, _) in written.items()}
+            return written, compose_daily_digest(
+                posts, evidence, featured, now, whats=whats, judged=judged
+            )
 
-    composed = compose_daily_digest(posts, evidence, featured, now, whats=whats)
+        written, composed = await compose(judged)
+        if judged is not None and not composed["chosen"]:
+            logger.warning("Nothing the judge chose can go out; the word rule decides")
+            judged = None
+            written, composed = await compose(None)
     chosen = composed["chosen"]
     if not chosen:
         return None
@@ -1150,6 +1323,18 @@ async def generate_daily_digest(db=None, now: datetime | None = None) -> dict | 
         "belowFloor": composed["belowFloor"],
         "whatRejections": what_rejections,
         "starHistoryFailed": star_history_failed,
+        "judged": judged is not None,
+        "judgements": [
+            {
+                "url": _url(c),
+                "value": round(value_judge.value(judged[_judge_key(c)]), 2),
+                **asdict(judged[_judge_key(c)]),
+            }
+            for c in chosen
+            if _judge_key(c) in judged
+        ]
+        if judged is not None
+        else [],
         "publicationSyncStatus": "synced",
         "evidenceContractVersion": 2,
         "createdAt": now,

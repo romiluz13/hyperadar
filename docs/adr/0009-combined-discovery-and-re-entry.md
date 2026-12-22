@@ -1,7 +1,7 @@
 # ADR 0009: Discovery combines Trending and search, and unfeatured repos re-enter
 
 **Date:** 2026-12-20
-**Status:** Accepted. Supersedes the "REST search only when Trending fails" part of ADR 0007 and the 2-item top-up of ADR 0008.
+**Status:** Accepted. Supersedes the "REST search only when Trending fails" part of ADR 0007 and the 2-item top-up of ADR 0008. Selection superseded in part by ADR 0010.
 
 ## Context
 
