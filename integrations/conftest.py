@@ -45,7 +45,8 @@ os.environ["MONGODB_DB"] = _test_db_name
 os.environ["PORT_CLIENT_ID"] = "test-suite-no-network"
 os.environ["PORT_CLIENT_SECRET"] = "test-suite-no-network"
 # A developer's own key must not switch the value judge on in tests.
-os.environ.pop("GEMINI_API_KEY", None)
+# Empty, not removed: a later load_dotenv() would fill a missing one.
+os.environ["GROVE_API_KEY"] = ""
 
 
 def pytest_configure(config):

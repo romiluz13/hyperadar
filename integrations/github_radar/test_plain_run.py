@@ -126,15 +126,15 @@ class _Site:
     def judge(self, payload):
         if self.scores is None:
             return _Response(503)
-        entries = json.loads(payload["contents"][0]["parts"][0]["text"])
+        entries = json.loads(payload["messages"][1]["content"])
         self.judged += [e["title"] for e in entries]
         rows = [
             {"id": e["id"], **_JUNK, **(self.scores.get(e["title"], {}) or {})}
             for e in entries
             if self.scores.get(e["title"], {}) is not None
         ]
-        part = {"text": json.dumps(rows)}
-        return _Response(payload={"candidates": [{"content": {"parts": [part]}}]})
+        message = {"content": json.dumps({"items": rows})}
+        return _Response(payload={"choices": [{"message": message}]})
 
     def answer(self, url, params):
         self.requested.append(f"{url} {params.get('query', '')}")
@@ -900,7 +900,8 @@ async def test_readmes_are_read_eight_at_once_and_repos_keep_their_order(
 def judge_on(monkeypatch):
     from _shared import value_judge
 
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    for name in ("GROVE_API_KEY", "GROVE_BASE_URL", "GROVE_MODEL"):
+        monkeypatch.setenv(name, "https://model.test")
     monkeypatch.setattr(value_judge, "_RETRY_WAIT_SECONDS", 0)
 
 
