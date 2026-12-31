@@ -222,12 +222,12 @@ GREAT = {
 
 
 def _judge_with(monkeypatch, scores: dict[str, dict] | None):
-    """Gemini at the network edge: scores by item title, or an outage for None.
+    """The model at the network edge: scores by item title, or an outage for None.
 
     A title scored None gets no answer.
     """
 
-    class Gemini:
+    class Model:
         def __init__(self, **_kwargs):
             pass
 
@@ -241,22 +241,23 @@ def _judge_with(monkeypatch, scores: dict[str, dict] | None):
             pass
 
         async def post(self, _url, json=None, **_kwargs):
-            request = httpx.Request("POST", "https://gemini.test")
+            request = httpx.Request("POST", "https://model.test")
             if scores is None:
                 return httpx.Response(503, request=request)
-            entries = jsonlib.loads(json["contents"][0]["parts"][0]["text"])
+            entries = jsonlib.loads(json["messages"][1]["content"])
             rows = [
                 {"id": e["id"], **JUNK, **(scores.get(e["title"], {}) or {})}
                 for e in entries
                 if scores.get(e["title"], {}) is not None
             ]
-            part = {"text": jsonlib.dumps(rows)}
-            body = {"candidates": [{"content": {"parts": [part]}}]}
+            message = {"content": jsonlib.dumps({"items": rows})}
+            body = {"choices": [{"message": message}]}
             return httpx.Response(200, json=body, request=request)
 
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    for name in ("GROVE_API_KEY", "GROVE_BASE_URL", "GROVE_MODEL"):
+        monkeypatch.setenv(name, "https://model.test")
     monkeypatch.setattr(value_judge, "_RETRY_WAIT_SECONDS", 0)
-    monkeypatch.setattr(httpx, "AsyncClient", Gemini)
+    monkeypatch.setattr(httpx, "AsyncClient", Model)
 
 
 def _seed_two_more_repos(db, monkeypatch):

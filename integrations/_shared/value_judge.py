@@ -1,11 +1,11 @@
 """The value judge: is an item worth telling AI builders about today? (ADR 0010)
 
-Gemini reads each item's own public text and scores it; code decides what the
+A model reads each item's own public text and scores it; code decides what the
 scores mean. The judge never sees stars or points, so popularity cannot leak
 into value, and it cannot override the hard rules, which stay in code.
 
-Without ``GEMINI_API_KEY`` the judge is off and its callers use the rules they
-had before it.
+It is the provider and model the agents use (``GROVE_*``). Without them the judge
+is off and its callers use the rules they had before it.
 """
 
 import asyncio
@@ -16,12 +16,10 @@ from dataclasses import dataclass
 
 import httpx
 
+from _shared.grove import grove_api_key, grove_headers, reasoning_params
+
 logger = logging.getLogger(__name__)
 
-MODEL = "gemini-4-hydrogen"
-_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-)
 _TIMEOUT_SECONDS = 90
 _BATCH_SIZE = 10
 _CONCURRENCY = 4
@@ -63,17 +61,28 @@ benchmarks, documentation, a credible author. 1: slogans only.
 
 Use the whole range. Most items are a 2 or a 3."""
 
-_SCHEMA = {
-    "type": "ARRAY",
-    "items": {
-        "type": "OBJECT",
-        "properties": {
-            "id": {"type": "INTEGER"},
-            "relevant": {"type": "BOOLEAN"},
-            **{name: {"type": "INTEGER"} for name in _SCORES},
-            "reason": {"type": "STRING"},
+_ROW = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "id": {"type": "integer"},
+        "relevant": {"type": "boolean"},
+        **{name: {"type": "integer"} for name in _SCORES},
+        "reason": {"type": "string"},
+    },
+    "required": ["id", "relevant", *_SCORES, "reason"],
+}
+_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "judgements",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"items": {"type": "array", "items": _ROW}},
+            "required": ["items"],
         },
-        "required": ["id", "relevant", *_SCORES, "reason"],
     },
 }
 
@@ -111,13 +120,14 @@ def combined_score(judgement: Judgement | None, hype: float) -> float:
     return worth + HYPE_WEIGHT * hype
 
 
+def _setting(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
 def is_on() -> bool:
-    return bool(_api_key())
-
-
-def _api_key() -> str:
-    # The Actions web UI stores a pasted newline, which no header may carry.
-    return os.environ.get("GEMINI_API_KEY", "").strip()
+    return bool(
+        grove_api_key() and _setting("GROVE_BASE_URL") and _setting("GROVE_MODEL")
+    )
 
 
 def _judgement(row: dict) -> Judgement:
@@ -136,26 +146,22 @@ async def _judge_batch(
 ) -> dict[str, Judgement]:
     entries = [{"id": i, **sources} for i, (_, sources) in enumerate(batch)]
     response = await client.post(
-        _URL,
-        headers={"x-goog-api-key": _api_key()},
+        f"{_setting('GROVE_BASE_URL').rstrip('/')}/chat/completions",
+        headers=grove_headers(),
         json={
-            "systemInstruction": {"parts": [{"text": _INSTRUCTIONS}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": json.dumps(entries, ensure_ascii=False)}],
-                }
+            "model": _setting("GROVE_MODEL"),
+            "messages": [
+                {"role": "system", "content": _INSTRUCTIONS},
+                {"role": "user", "content": json.dumps(entries, ensure_ascii=False)},
             ],
-            "generationConfig": {
-                "temperature": 0,
-                "responseMimeType": "application/json",
-                "responseSchema": _SCHEMA,
-            },
+            "temperature": 0,
+            "response_format": _RESPONSE_FORMAT,
+            **reasoning_params(),
         },
         timeout=_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
-    rows = json.loads(response.json()["candidates"][0]["content"]["parts"][0]["text"])
+    rows = json.loads(response.json()["choices"][0]["message"]["content"])["items"]
     judged = {}
     for row in rows:
         try:
@@ -180,13 +186,13 @@ async def judge(
     """Judge each item from its sources, keyed as given.
 
     An item left without a judgement is asked about once more: alone when
-    Gemini answered, so one blocked item cannot cost its batch, and with its
+    the model answered, so one blocked item cannot cost its batch, and with its
     whole batch when the request itself failed. What is still missing is left
     out, for the caller's word rules. Raises ``JudgeUnavailable`` when the judge is
     off or more than half of the items have no judgement by the deadline.
     """
     if not is_on():
-        raise JudgeUnavailable("GEMINI_API_KEY is not set")
+        raise JudgeUnavailable("GROVE_API_KEY, GROVE_BASE_URL or GROVE_MODEL is not set")
     owns_client = client is None
     if client is None:
         client = httpx.AsyncClient()
@@ -200,8 +206,13 @@ async def judge(
             try:
                 judged.update(await _judge_batch(client, batch))
             except (httpx.HTTPError, LookupError, TypeError, ValueError) as e:
-                # The type only: an HTTP error's text can carry the request.
-                logger.warning("value judge: a batch failed: %s", type(e).__name__)
+                # No error text: it can carry the request.
+                logger.warning(
+                    "value judge: a batch failed: %s",
+                    f"HTTP {e.response.status_code}"
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else type(e).__name__,
+                )
                 if isinstance(e, httpx.HTTPError):
                     again.append(batch)
                     if isinstance(e, httpx.HTTPStatusError):

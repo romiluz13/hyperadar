@@ -31,3 +31,11 @@ The hype score answers "what is getting stars?". The digest should answer "what 
 
 - A thread that links an article is judged on its title and link; the article is not read.
 - Topics that appear across several sources are not grouped yet.
+
+## Amendment 2027-01-01: the judge uses the agents' provider
+
+The judge judged 0 items on every production run from 12-23: the Google account had passed its spending cap (429), and the key was later invalid. It now sends the same instructions to the provider and model in `GROVE_*` (`deepseek/deepseek-v4.1-flash` on OpenScale), as a `json_schema` chat completion. `GEMINI_API_KEY` is no longer read.
+
+- On the 40 candidates of 12-22, DeepSeek agreed with the stored Gemini answers on send or skip for 37 of 40 and 38 of 40 in two runs, and on relevance for 38 of 40.
+- Public project text now goes to OpenScale and DeepSeek instead of Google.
+- There is no separate off switch. The word rules still take over when the judge fails.
