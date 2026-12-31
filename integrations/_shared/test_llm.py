@@ -1,4 +1,4 @@
-"""Chat model construction for Grove and Gemini."""
+"""Chat model construction for Grove, Gemini and OpenScale."""
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -39,3 +39,12 @@ def test_grove_requests_are_left_unchanged(monkeypatch):
     monkeypatch.setenv("GROVE_MODEL", "some-model")
     payload = build_chat_model(temperature=0.7)._get_request_payload(_tool_call_messages())
     assert all("extra_content" not in c for c in _replayed_tool_calls(payload))
+
+
+def test_openscale_requests_turn_reasoning_off(monkeypatch):
+    """OpenScale wants DeepSeek's reasoning_content replayed on tool turns; the library drops it."""
+    monkeypatch.setenv("GROVE_API_KEY", "k")
+    monkeypatch.setenv("GROVE_BASE_URL", "https://api.openscale.so/v1")
+    monkeypatch.setenv("GROVE_MODEL", "deepseek/deepseek-v4.1-flash")
+    payload = build_chat_model(temperature=0.7)._get_request_payload(_tool_call_messages())
+    assert payload["reasoning_effort"] == "none"

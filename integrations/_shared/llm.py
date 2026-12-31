@@ -1,10 +1,10 @@
-"""Chat model for the agents: Grove (Azure APIM) or any OpenAI-compatible provider such as Gemini."""
+"""Chat model for the agents: any OpenAI-compatible provider, such as OpenScale, Gemini or Grove."""
 
 import os
 
 from langchain_openai import ChatOpenAI
 
-from _shared.grove import grove_api_key
+from _shared.grove import grove_api_key, reasoning_params
 
 _GEMINI_HOST = "generativelanguage.googleapis.com"
 # Documented placeholder for tool calls whose real signature is unavailable.
@@ -33,4 +33,5 @@ def build_chat_model(temperature: float) -> ChatOpenAI:
         base_url=base_url,
         default_headers={"api-key": grove_api_key()},
         temperature=temperature,
+        **reasoning_params(),
     )

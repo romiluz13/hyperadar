@@ -21,3 +21,15 @@ def grove_headers() -> dict[str, str]:
     """
     key = grove_api_key()
     return {"api-key": key, "Authorization": f"Bearer {key}"}
+
+
+def reasoning_params() -> dict[str, str]:
+    """Turn reasoning off for DeepSeek on OpenScale; nothing for other providers.
+
+    It is on by default there, slows the short calls here, and has to be sent
+    back on tool turns, which langchain-openai does not do.
+    """
+    on_openscale = "api.openscale.so" in os.environ.get("GROVE_BASE_URL", "")
+    if on_openscale and os.environ.get("GROVE_MODEL", "").startswith("deepseek/"):
+        return {"reasoning_effort": "none"}
+    return {}

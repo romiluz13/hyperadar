@@ -63,7 +63,7 @@ from _shared.engagement import (  # noqa: E402
     is_repo_segment,
     repo_slug,
 )
-from _shared.grove import grove_headers  # noqa: E402
+from _shared.grove import grove_headers, reasoning_params  # noqa: E402
 from _shared.html_text import PLAIN_TEXT_MAX_CHARS, plain_text  # noqa: E402
 from _shared.hype_score import hype_score  # noqa: E402
 from _shared.item_text import (  # noqa: E402
@@ -324,6 +324,7 @@ async def _call_grove(entries: list[dict]) -> list[dict]:
                 "model": os.environ["GROVE_MODEL"],
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
+                **reasoning_params(),
             },
         )
         r.raise_for_status()

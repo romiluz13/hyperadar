@@ -30,7 +30,8 @@
 - [ ] Configure GitHub Actions secrets: `MONGODB_URI`, `PORT_CLIENT_ID`,
       `PORT_CLIENT_SECRET`, `GROVE_API_KEY`, `GROVE_BASE_URL`, and `GROVE_MODEL`.
       Optional `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` override the `GROVE_*` trio: set all three or none (any
-      OpenAI-compatible provider; Gemini: `https://generativelanguage.googleapis.com/v1beta/openai`).
+      OpenAI-compatible provider; Gemini: `https://generativelanguage.googleapis.com/v1beta/openai`). OpenScale with DeepSeek: `https://api.openscale.so/v1` and
+      `deepseek/deepseek-v4.1-flash` ([docs](https://openscale.so/docs)).
       Delete them to return to Grove.
       Optional `GEMINI_API_KEY` switches the value judge on (ADR 0010); delete it to return to the word rules.
 - [ ] Configure the agent-specific GitHub Actions secrets: `MONID_API_KEY`
