@@ -239,7 +239,7 @@ set -a; source ../../.env; set +a
 npm run dev                 # → http://localhost:3000
 ```
 
-**Run an agent locally** (needs Grove LLM + GitHub token + Voyage API key):
+**Run an agent locally** (needs an LLM key (`GROVE_*` in `.env`, OpenScale by default) + GitHub token + Voyage API key):
 
 ```bash
 cd integrations/github_radar

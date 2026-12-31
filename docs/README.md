@@ -10,7 +10,7 @@ governed on-demand workflow.
 - **Product:** Next.js on Vercel.
 - **Agent execution:** local packages and the Port-dispatched GitHub Actions
   runner.
-- **Agent framework:** Deep Agents / LangGraph with Grove.
+- **Agent framework:** Deep Agents / LangGraph with DeepSeek on OpenScale (any OpenAI-compatible provider works).
 - **Evidence and memory:** MongoDB Atlas collections, time-series observations,
   Vector Search, and per-run `agent_runs` records.
 - **Operations:** Port catalog entities and an admin-only Port Workflow.
