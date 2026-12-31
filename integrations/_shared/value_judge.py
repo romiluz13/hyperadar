@@ -205,7 +205,7 @@ async def judge(
         async with limit:
             try:
                 judged.update(await _judge_batch(client, batch))
-            except (httpx.HTTPError, LookupError, TypeError, ValueError) as e:
+            except (httpx.HTTPError, httpx.InvalidURL, LookupError, TypeError, ValueError) as e:
                 # No error text: it can carry the request.
                 logger.warning(
                     "value judge: a batch failed: %s",

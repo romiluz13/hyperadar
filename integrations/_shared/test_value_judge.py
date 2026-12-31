@@ -250,3 +250,11 @@ async def test_the_agents_provider_and_model_are_the_judge_s():
     assert body["model"] == "deepseek/deepseek-v4.1-flash"
     assert body["reasoning_effort"] == "none"
     assert body["response_format"]["type"] == "json_schema"
+
+
+async def test_a_mistyped_provider_address_leaves_the_word_rules_to_decide(monkeypatch):
+    monkeypatch.setenv("GROVE_BASE_URL", "https://api.openscale.so:port/v1")
+
+    async with _client(lambda request: _reply([])) as client:
+        with pytest.raises(JudgeUnavailable):
+            await judge({"a/b": {"title": "b"}}, client=client)

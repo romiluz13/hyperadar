@@ -1,7 +1,7 @@
 # ADR 0010: An AI judge decides what is worth sending
 
 **Date:** 2026-12-22
-**Status:** Accepted. Rom approved the plan on 2026-12-22. Supersedes "no LLM in selection" of ADR 0007, "Grove never chooses" of ADR 0008 for selection (Grove still only writes), and the scope rule of ADR 0009 while the judge is on.
+**Status:** Accepted. Rom approved the plan on 2026-12-22. Amended 2027-01-01: the Gemini provider, key and off switch named below are replaced (see the last section). Supersedes "no LLM in selection" of ADR 0007, "Grove never chooses" of ADR 0008 for selection (Grove still only writes), and the scope rule of ADR 0009 while the judge is on.
 
 ## Context
 
