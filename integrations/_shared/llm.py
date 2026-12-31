@@ -1,4 +1,4 @@
-"""Chat model for the agents: Grove (Azure APIM) or any OpenAI-compatible provider such as Gemini."""
+"""Chat model for the agents: any OpenAI-compatible provider, such as OpenScale, Gemini or Grove."""
 
 import os
 
@@ -7,6 +7,7 @@ from langchain_openai import ChatOpenAI
 from _shared.grove import grove_api_key
 
 _GEMINI_HOST = "generativelanguage.googleapis.com"
+_OPENSCALE_HOST = "api.openscale.so"
 # Documented placeholder for tool calls whose real signature is unavailable.
 _SKIP_SIGNATURE = "skip_thought_signature_validator"
 
@@ -33,4 +34,7 @@ def build_chat_model(temperature: float) -> ChatOpenAI:
         base_url=base_url,
         default_headers={"api-key": grove_api_key()},
         temperature=temperature,
+        # DeepSeek on OpenScale wants reasoning_content sent back on tool turns,
+        # and langchain-openai drops it.
+        reasoning_effort="none" if _OPENSCALE_HOST in base_url else None,
     )
