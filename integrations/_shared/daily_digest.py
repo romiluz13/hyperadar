@@ -433,16 +433,13 @@ def _tells_enough(post: dict) -> bool:
 def _has_content(candidate: dict) -> bool:
     """The content rule: what the item would say beyond its title.
 
-    A thread that only links an article passes here; ``_on_topic`` drops it
+    A thread without enough text of its own passes here; ``_on_topic`` drops it
     when no judge read it.
     """
     post, slot = candidate["post"], candidate["slot"]
     project = post.get("project", {})
     if slot == "reddit":
-        link = project.get("contentHref") or ""
-        if _is_reddit_media(link):
-            return False
-        return _tells_enough(post) or _links_an_article(post)
+        return not _is_reddit_media(project.get("contentHref") or "")
     if slot == "hn":
         return len(plain_text(project.get("storyText"))) >= HN_MIN_STORY_CHARS
     if slot == "video":
@@ -482,8 +479,8 @@ def _breaks_a_hard_rule(candidate: dict, evidence: dict) -> bool:
 def _on_topic(candidate: dict, evidence: dict) -> bool:
     """The word rule: a repo, gem or Show HN post is about AI or dev tools.
 
-    Reddit and video sources are scoped, but a thread that only links an
-    article needs the judge.
+    Reddit and video sources are scoped, but a thread without enough text of
+    its own needs the judge.
     """
     if candidate["slot"] == "reddit":
         return _tells_enough(candidate["post"])
@@ -1050,8 +1047,10 @@ async def _what_sources(
     A repo speaks for itself. A Reddit thread or Show HN post with enough of its
     own text is summarised from it. A Reddit thread that links a GitHub repo
     also carries that repo's sources, so without enough text, or when Grove's
-    summary is rejected, it takes that repo's `what`. A video's stored
-    description is a byline, so videos carry no `what`.
+    summary is rejected, it takes that repo's `what`. Any other Reddit thread is
+    summarised from its headline and what text it has, and its headline stands in
+    when that summary is rejected. A video's stored description is a byline, so
+    videos carry no `what`.
     """
     post = candidate["post"]
     project = post.get("project", {})
@@ -1071,8 +1070,14 @@ async def _what_sources(
     )
     if len(text) >= minimum:
         return {**(linked or {}), "title": project.get("title", ""), "text": text}
-    if linked is None and _other_slot(post) == "reddit" and _links_an_article(post):
-        return {"title": project.get("title", ""), "link": link}
+    if linked is None and _other_slot(post) == "reddit":
+        title = project.get("title", "")
+        return {
+            "title": title,
+            "about": title,
+            **({"text": text} if text else {}),
+            **({"link": link} if _links_an_article(post) else {}),
+        }
     return linked
 
 

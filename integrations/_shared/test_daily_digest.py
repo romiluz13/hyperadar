@@ -16,6 +16,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from _shared.value_judge import Judgement
 from _shared import daily_digest  # noqa: E402
 from _shared.daily_digest import (  # noqa: E402
     _build_grove_prompt,
@@ -1042,6 +1043,38 @@ class TestDigestItemWhat:
         assert seen[0]["sources"]["text"] == _BODY
         assert result["whatRejections"] == 1
 
+    async def test_a_judged_thread_with_no_text_takes_its_headline_when_the_summary_is_rejected(
+        self, monkeypatch
+    ):
+        headline = "Anthropic sends conversation titles in plaintext"
+        _judge_says(monkeypatch, _judgement(useful=4))
+        seen: list = []
+        _grove_whats(monkeypatch, {0: "A report about leaked telemetry."}, seen)
+
+        result = await self._digest(
+            monkeypatch, [_slot_reddit(headline, 11721, body="")]
+        )
+
+        assert [item["what"] for item in result["items"]] == [headline]
+        assert seen[0]["sources"]["title"] == headline
+
+    async def test_a_judged_thread_with_short_text_is_summarised_from_headline_and_text(
+        self, monkeypatch
+    ):
+        _judge_says(monkeypatch, _judgement(useful=4))
+        seen: list = []
+        _grove_whats(monkeypatch, {0: "A model release with open weights."}, seen)
+
+        result = await self._digest(
+            monkeypatch,
+            [_slot_reddit("River model release", 1065, body="Open weights.")],
+        )
+
+        assert [item["what"] for item in result["items"]] == [
+            "A model release with open weights."
+        ]
+        assert seen[0]["sources"]["text"] == "Open weights."
+
     async def test_a_reddit_link_to_a_github_repo_takes_that_repos_what(
         self, monkeypatch
     ):
@@ -1522,6 +1555,44 @@ def _compose(posts, evidence=None, featured=None, whats=None):
 
 def _titles(result) -> list[str]:
     return [chosen["post"]["project"]["title"] for chosen in result["chosen"]]
+
+
+def _judgement(useful: int = 4, relevant: bool = True) -> Judgement:
+    return Judgement(relevant, useful, useful, useful, useful, "because")
+
+
+def _judge_says(monkeypatch, judgement: Judgement):
+    """The value judge is on and answers ``judgement`` for every item."""
+
+    async def judge(items):
+        return {key: judgement for key in items}
+
+    monkeypatch.setattr(daily_digest.value_judge, "is_on", lambda: True)
+    monkeypatch.setattr(daily_digest.value_judge, "judge", judge)
+
+
+class TestThreadsWithoutText:
+    """A Reddit thread with no text of its own needs the value judge's yes."""
+
+    def _slots_for(self, judgement):
+        thread = _slot_reddit("headline", 900, body="")
+        judged = None if judgement is None else {thread["project"]["url"]: judgement}
+        candidates = daily_digest.digest_candidates(
+            [thread], {}, set(), SLOT_NOW, judged
+        )
+        return [c["slot"] for c in candidates]
+
+    def test_worth_sending_makes_it_a_candidate(self):
+        assert self._slots_for(_judgement(useful=3)) == ["reddit"]
+
+    def test_scored_too_low_it_does_not(self):
+        assert self._slots_for(_judgement(useful=2)) == []
+
+    def test_irrelevant_it_does_not(self):
+        assert self._slots_for(_judgement(relevant=False)) == []
+
+    def test_without_the_judge_it_does_not(self):
+        assert self._slots_for(None) == []
 
 
 class TestRepoSlotRules:
