@@ -64,7 +64,9 @@ REDDIT_MIN_UPVOTES = 300
 REDDIT_MIN_COMMENTS = 30
 REDDIT_MIN_BODY_CHARS = 200
 _REDDIT_MIN_COMMENTS = 1
-_YOUTUBE_MIN_VIEWS = 100
+# The daily digest's bar for a video. Posting one earlier would start its
+# cooldown before the digest can take it.
+VIDEO_MIN_VIEWS = 20_000
 _YOUTUBE_MIN_AGE_HOURS = 1.0
 _OUTFORM_FLOOR = 3.0
 
@@ -84,7 +86,7 @@ def should_publish_heat(
     - heat_score >= threshold (stub 40, to be calibrated from the post-gate
       score distribution)
     - past the source noise floor (reddit: >=20 upvotes and >=1 comment;
-      youtube: >=100 views and age >=1h)
+      youtube: the digest's view bar and age >=1h)
     - when the baseline confidence is high, a genuine breakout (>=3.0x the
       source baseline). First discovery with no baseline (fallback) is NOT
       silenced by the outperform floor — the threshold + noise floor filter it.
@@ -145,7 +147,7 @@ def _passes_noise_floor(source_type: str, item: dict) -> bool:
         )
     if source_type == "youtube":
         return (
-            item.get("view_count", 0) >= _YOUTUBE_MIN_VIEWS
+            item.get("view_count", 0) >= VIDEO_MIN_VIEWS
             and item.get("age_hours", 0.0) >= _YOUTUBE_MIN_AGE_HOURS
         )
     return False

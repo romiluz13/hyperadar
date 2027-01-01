@@ -522,6 +522,8 @@ async def test_a_breakout_behind_more_viewed_flat_videos_still_passes(db):
                 ]
             }
         if path == "/search":
+            # A busy channel has more uploads in the window than the post cap.
+            assert params["maxResults"] == "50"
             return {
                 "items": [
                     {
@@ -559,3 +561,26 @@ async def test_a_breakout_behind_more_viewed_flat_videos_still_passes(db):
         result = await fetch_youtube_candidates_with_velocity(max_results=2)
 
     assert [c["title"] for c in result] == ["breakout"]
+
+
+async def test_a_video_below_the_digest_view_bar_is_not_posted_yet(db):
+    """Posting it early would start the cooldown before the digest can take it."""
+    now = datetime.now(timezone.utc)
+    candidate = {
+        "url": "https://www.youtube.com/watch?v=early",
+        "title": "Early Breakout",
+        "channel": "Small",
+        "viewCount": 19_000,
+        "like_count": 1_900,
+        "uploadDate": (now - timedelta(days=1)).strftime("%Y%m%d"),
+        "channel_subscribers": 1000,
+    }
+
+    with patch(
+        "source.fetch_youtube_candidates",
+        new_callable=AsyncMock,
+        return_value=[candidate],
+    ):
+        result = await fetch_youtube_candidates_with_velocity(max_results=10)
+
+    assert result == []

@@ -1,7 +1,7 @@
 # ADR 0004: YouTube Data API v3 replaces yt-dlp for the @youtube-trends source
 
 **Date:** 2026-07-29
-**Status:** Accepted
+**Status:** Accepted. Amended 2027-01-01 (quota, view bar).
 
 ## Context
 
@@ -79,6 +79,11 @@ analysis.
   and one `videos.list` call per 50 videos (the
   [API limit](https://developers.google.com/youtube/v3/docs/videos/list)).
   The search bucket is the tight one: four full runs a day fit, a fifth does not.
+
+- **View bar (2027-01-01)** — a video is posted only once it reaches the daily
+  digest's 20,000 views. Each search asks for 50 uploads, the
+  [API maximum](https://www.googleapis.com/discovery/v1/apis/youtube/v3/rest),
+  and the 20-post cap applies after the heat gate.
 
 - **`commentCount` is fetched but not surfaced** — the API returns it in the
   `statistics` part, but the candidate dict omits it (matching the old yt-dlp

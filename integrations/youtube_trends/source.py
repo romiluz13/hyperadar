@@ -28,14 +28,14 @@ import httpx
 from _shared.heat import compute_heat_score, should_publish_heat
 
 
-# Curated AI-dev channel allowlist (verified handles from research).
+# Curated AI-dev channel allowlist.
 CHANNELS = [
     "https://www.youtube.com/@Chase-H-AI/videos",
     "https://www.youtube.com/@aiDotEngineer/videos",
     "https://www.youtube.com/@matthew_berman/videos",
     "https://www.youtube.com/@IndyDevDan/videos",
     "https://www.youtube.com/@ShawhinTalebi/videos",
-    "https://www.youtube.com/@HaykSimonyan/videos",
+    "https://www.youtube.com/@hayk.simonyan/videos",
     "https://www.youtube.com/@mattpocockuk/videos",
     "https://www.youtube.com/@DevOpsRoundup/videos",
     "https://www.youtube.com/@PeterYangYT/videos",
@@ -56,6 +56,8 @@ CHANNELS = [
 YOUTUBE_FETCH_CONCURRENCY = 8
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
 YOUTUBE_LOOKBACK_DAYS = 14
+# search.list's maximum; a busy channel uploads more than the post cap in 14 days.
+YOUTUBE_UPLOADS_PER_CHANNEL = 50
 YOUTUBE_API_TIMEOUT_SECONDS = 30
 _AUTH_ERROR_MSG = "YouTube API auth failed — check YOUTUBE_API_KEY (401/403)"
 
@@ -173,14 +175,16 @@ async def _fetch_one_channel_via_api(channel_url: str, max_results: int) -> list
         ) from None
 
 
-async def fetch_youtube_candidates(max_results_per_channel: int = 8) -> list[dict]:
+async def fetch_youtube_candidates(
+    max_results_per_channel: int = YOUTUBE_UPLOADS_PER_CHANNEL,
+) -> list[dict]:
     """Discover recent AI-dev videos from a curated channel allowlist.
 
     Uses the YouTube Data API v3 (channels.list -> search.list -> videos.list)
     to scan each channel for recent uploads (last YOUTUBE_LOOKBACK_DAYS days),
     preserving channel identity, view counts, and channel subscriber count.
-    Returns every one, most viewed first: a cap here would drop small breakouts
-    before the heat gate sees them.
+    Returns all fetched videos, most viewed first, with no cap across channels:
+    one here would drop small breakouts before the heat gate sees them.
     """
     # Global prerequisite: the YouTube Data API v3 needs a key. A missing key
     # is a global failure (not per-channel), so raise immediately rather than
@@ -308,7 +312,7 @@ async def fetch_youtube_candidates_with_velocity(
         save_view_snapshot,
     )
 
-    candidates = await fetch_youtube_candidates(max_results_per_channel=max_results)
+    candidates = await fetch_youtube_candidates()
     if not candidates:
         return []
 
