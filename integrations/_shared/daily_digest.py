@@ -9,9 +9,11 @@ A hidden gem is a repo @hidden-gems found on its own GitHub scan; it needs
 ``DAILY_DIGEST_GEM_MIN_STARS_THIS_WEEK`` measured stars, the repo scope rule
 and a `what`.
 A non-repo item needs real content and real engagement: the
-Reddit gate reads ``project.bodyText`` and ``project.contentHref`` (written by
-reddit_pulse), the HN gate reads ``project.storyText`` (written by
-hidden_gems), and a post without those fields fails the content rule. A
+HN gate reads ``project.storyText`` (written by hidden_gems), and a post without
+it fails the content rule. The Reddit gate reads ``project.bodyText`` and
+``project.contentHref`` (written by reddit_pulse): a thread with neither enough
+text nor a GitHub link takes a slot only when the value judge finds it worth
+sending, and a known image or gallery link never does. A
 non-repo post whose verdict is in ``NON_REPO_EXCLUDED_VERDICTS`` never takes a
 slot. A Show HN post, and a repo github_radar did not post, must pass
 ``scope_keywords.hn_on_topic``. When star history fails, no repo qualifies, the
@@ -28,9 +30,11 @@ stored beside the items, since items are served to the public.
 Grove never chooses. In one call it writes a blurb for each candidate (the
 repos and items up to ``SPARE_CANDIDATES`` past each slot's capacity) and a
 `what` from the item's own sources: a repo's About line, README excerpt and
-topics, or a thread's own text. A `what` is kept only when
+topics, or a thread's own text (its headline too when the text is short). A
+`what` is kept only when
 ``item_text.grounded_what`` accepts it; otherwise the cleaned About line
-stands in, or nothing, and ``whatRejections`` on the stored digest counts
+stands in (for a Reddit thread with neither enough text nor a link, its
+headline), or nothing, and ``whatRejections`` on the stored digest counts
 each chosen item's `what` Grove did not deliver. Grove's blurb is kept only
 when ``item_text.safe_blurb`` accepts it; otherwise the post's code-built
 evidence line stands in. A Reddit or HN candidate left with no `what` gives
@@ -1072,12 +1076,9 @@ async def _what_sources(
         return {**(linked or {}), "title": project.get("title", ""), "text": text}
     if linked is None and _other_slot(post) == "reddit":
         title = project.get("title", "")
-        article = _links_an_article(post)
-        return {
-            "title": title,
-            **({"link": link} if article else {"about": title}),
-            **({"text": text} if text else {}),
-        }
+        if _links_an_article(post):
+            return {"title": title, "link": link}
+        return {"title": title, "about": title, **({"text": text} if text else {})}
     return linked
 
 
@@ -1134,6 +1135,10 @@ def _choose_what(sources: dict | None, grove_what: object) -> tuple[str | None, 
     if accepted:
         return accepted, False
     about = _clean_what(sources.get("about"))
+    # A headline cut short can say the opposite of the whole one.
+    if about and sources["about"] == sources.get("title"):
+        if len(about) < len(" ".join(html.unescape(sources["about"]).split())):
+            about += "…"
     return (None if about and carries_link_or_markup(about) else about), True
 
 

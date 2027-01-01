@@ -22,7 +22,6 @@ from datetime import datetime, timezone
 import httpx
 
 from _shared.heat import (
-    REDDIT_MIN_BODY_CHARS,
     REDDIT_MIN_COMMENTS,
     REDDIT_MIN_UPVOTES,
     compute_heat_score,
@@ -460,10 +459,10 @@ async def fetch_reddit_candidates(
         ):
             gated.append(c)
 
-    # Threads the digest can use come first, then heat, then the upvote delta.
+    # Threads past the digest's bar come first, then heat, then the upvote delta.
+    # Text does not count: the digest's judge reads a thread without any.
     gated.sort(
         key=lambda c: (
-            _meets_digest_bar(c) and len(c["body_text"]) >= REDDIT_MIN_BODY_CHARS,
             _meets_digest_bar(c),
             c["heat_score"],
             c.get("upvotes_delta", 0),

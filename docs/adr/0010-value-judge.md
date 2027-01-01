@@ -45,6 +45,6 @@ The judge judged 0 items on every production run from 12-23: the Google account 
 The Reddit endpoint returns no outbound link, and many of the biggest news threads have no body, so the content rule dropped them however the judge scored them.
 
 - A Reddit thread with neither 200 characters of its own text nor a GitHub link may now take a slot when the judge finds it worth sending. Without the judge it still does not. The engagement floors and the 30-day memory are unchanged.
-- The judge and Grove see its headline and whatever short text it has. When Grove's sentence fails the grounding check, the headline stands in as the `what`, except for a thread that links an article, which behaves as before.
+- The judge and Grove see its headline and whatever short text it has. When Grove's sentence fails the grounding check, the headline stands in as the `what`, except for a thread that links an article, which behaves as before. A headline cut to length ends in an ellipsis, and one that reads as a link or markup (a name like `Z.ai`) stands in for nothing.
 - The headline is a Reddit user's claim, and nothing checks it against a source.
 - With no link, an image or video post can no longer be told apart from a text post; the judge alone keeps memes out.

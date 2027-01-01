@@ -16,7 +16,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from _shared.value_judge import Judgement
+from _shared.value_judge import Judgement  # noqa: E402
 from _shared import daily_digest  # noqa: E402
 from _shared.daily_digest import (  # noqa: E402
     _build_grove_prompt,
@@ -1074,6 +1074,30 @@ class TestDigestItemWhat:
             "A model release with open weights."
         ]
         assert seen[0]["sources"]["text"] == "Open weights."
+
+    async def test_a_cut_headline_is_marked_as_cut(self, monkeypatch):
+        headline = "Pretraining research is blocked " * 6 + "but only for some"
+        _judge_says(monkeypatch, _judgement(useful=4))
+        _grove_whats(monkeypatch, {})
+
+        result = await self._digest(monkeypatch, [_slot_reddit(headline, 900, body="")])
+
+        what = result["items"][0]["what"]
+        assert what.endswith("…") and len(what) <= 141
+
+    async def test_an_article_link_thread_is_summarised_from_headline_and_link_only(
+        self, monkeypatch
+    ):
+        _judge_says(monkeypatch, _judgement(useful=4))
+        seen: list = []
+        _grove_whats(monkeypatch, {}, seen)
+        link = "https://news.example.com/story"
+
+        await self._digest(
+            monkeypatch, [_slot_reddit("Story", 900, body="Short note.", link=link)]
+        )
+
+        assert seen[0]["sources"] == {"title": "Story", "link": link}
 
     async def test_a_reddit_link_to_a_github_repo_takes_that_repos_what(
         self, monkeypatch

@@ -118,7 +118,8 @@ on 2027-01-01 read 19 of 19 subreddits and 167 posts at $0.
 - `top` of the past day replaces `rising`: nothing is older than 24 hours.
 - Each post has a title, text (cut at 1,000 characters), score, comment count
   and creation time. It has **no outbound link**: `contentHref` is empty, so a
-  link post with no text does not pass the daily digest's Reddit gate.
+  link post with no text passes the daily digest's Reddit gate only on the value
+  judge's yes (ADR 0010, amendment).
 - The free tier is 50 calls an hour and 200 a day per workspace, shared with
   Monid's other free social tools. A run makes 19 calls, at most 38.
 - A 404 `not_found` means the subreddit had no post in the past day. A run in

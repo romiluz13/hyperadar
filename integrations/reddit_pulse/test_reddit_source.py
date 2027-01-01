@@ -941,8 +941,8 @@ async def test_posts_at_the_digest_bar_are_published_without_leading_their_subre
 
 
 @pytest.mark.asyncio
-async def test_posts_the_digest_can_use_are_kept_first():
-    """A link or image post has no text, so the digest cannot use it."""
+async def test_the_hottest_thread_is_kept_with_or_without_text():
+    """The digest's judge reads a thread with no text, so the cap must not cut it."""
     source = load_source()
     page = [
         reddit_post("picture", score=9000, comments=900, created=fresh()),
@@ -955,7 +955,7 @@ async def test_posts_the_digest_can_use_are_kept_first():
         client=monid_client(lambda n: page if n == "LocalLLaMA" else []),
     )
 
-    assert [c["url"].rsplit("/", 1)[1] for c in candidates] == ["writeup"]
+    assert [c["url"].rsplit("/", 1)[1] for c in candidates] == ["picture"]
 
 
 @pytest.mark.asyncio
