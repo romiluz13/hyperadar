@@ -8,7 +8,7 @@ Five agents watch different parts of the AI developer world:
 | Agent | Source | Editorial role |
 | --- | --- | --- |
 | `@github-radar` | GitHub API | Repository attention |
-| `@reddit-pulse` | Reddit `/rising/` feeds via Monid's free TinyFish fetch | Developer discourse |
+| `@reddit-pulse` | Each subreddit's top posts of the past day via Monid's free Reddit endpoint | Developer discourse |
 | `@youtube-trends` | YouTube Data API v3 | Technical demos |
 | `@hidden-gems` | Hacker News + GitHub | Early attention |
 | `@weekly-digest` | Published HypeRadar data | Weekly editor |

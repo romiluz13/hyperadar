@@ -3,7 +3,8 @@
 **Date:** 2026-11-10
 **Status:** Accepted. Replaces the Bright Data `bdata pipelines reddit_posts`
 source in `integrations/reddit_pulse/reddit_source.py`. Amended 2026-11-18 (see
-the last section): 19 subreddits, retries; the 16 below is the original count.
+"Amendment 2026-11-18"): 19 subreddits, retries; the 16 below is the original count.
+Amended 2027-01-01 (last section): a different Monid endpoint replaces the fetch.
 
 ## Context
 
@@ -101,3 +102,25 @@ Nine scheduled runs after this ADR (2026-11-10 to 11-18) showed three things
   scored=… published=…`, still with `print`. The launch-subreddit corpus point
   above is superseded the same way: launch posts no longer feed a @github-radar
   match.
+
+## Amendment 2027-01-01: Monid's free Reddit endpoint replaces the fetch
+
+Reddit answered 403 to the rising-feed address for 17 to 19 of the 19 feeds, and
+retries up to three minutes apart did not help, so no Reddit post reached the
+feed. The HTML pages `/r/<sub>/rising/` and `/r/<sub>/top/` still loaded through
+the fetch, but for five of the large subreddits they carried no posts and for
+most others about three, without post text.
+
+`reddit_source.py` now calls Monid's `sft /free/reddit/subreddit-posts` once per
+subreddit with `sort: top`, `postedWithin: yesterday`, `limit: 25`. A live run
+on 2027-01-01 read 19 of 19 subreddits and 167 posts at $0.
+
+- `top` of the past day replaces `rising`: nothing is older than 24 hours.
+- Each post has a title, text (cut at 1,000 characters), score, comment count
+  and creation time. It has **no outbound link**: `contentHref` is empty, so a
+  link post with no text does not pass the daily digest's Reddit gate.
+- The free tier is 50 calls an hour and 200 a day per workspace, shared with
+  Monid's other free social tools. A run makes 19 calls, at most 38.
+- A 404 `not_found` means the subreddit had no post in the past day. A run in
+  which every subreddit comes back empty counts as a broken source.
+- The TinyFish feed parser is gone.

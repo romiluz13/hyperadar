@@ -1,16 +1,14 @@
-"""Reddit source — each subreddit's rising feed, fetched for free through Monid.
+"""Reddit source — each subreddit's top posts of the past day, free through Monid.
 
-Monid's TinyFish ``/free/fetch`` endpoint ($0 per call, 1,000 URLs/day) loads
-Reddit's rising-feed markup, whose ``<shreddit-post>`` elements carry the score,
-comment count and creation time. Reddit's JSON listings answer 403 to it, and
-the earlier Bright Data pipeline was paid; see ADR 0006.
+Monid's ``sft /free/reddit/subreddit-posts`` endpoint ($0 per call; 50 an hour
+and 200 a day for the workspace) answers with each post's title, text, score,
+comment count and creation time. Reddit answers 403 to the feed address the
+earlier free-fetch route read; see ADR 0006.
 
-Each candidate keeps the post's self-text as ``body_text`` (at most
-``REDDIT_BODY_MAX_CHARS``) and its ``content-href`` link as ``content_href``
-(empty when absent), apart from the joined ``description``; the agent stores
-them as ``project.bodyText`` and ``project.contentHref``, which the daily
-digest's Reddit gate reads. The parser reads no flair: none is among the
-attributes ADR 0006 records, and no live capture has checked for one.
+Each candidate keeps the post's self-text as ``body_text`` (the endpoint cuts it
+at 1,000 characters), which the agent stores as ``project.bodyText`` for the
+daily digest's Reddit gate. The endpoint does not say where a link post points,
+so ``content_href`` is empty.
 
 Requires: ``MONID_API_KEY`` (a Monid API key; the free endpoint bills $0).
 """
@@ -20,7 +18,6 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from html.parser import HTMLParser
 
 import httpx
 
@@ -55,15 +52,18 @@ SUBREDDITS = [
     *LAUNCH_SUBREDDITS,
 ]
 MONID_API_URL = "https://api.monid.ai"
-MONID_FETCH_BATCH = 10  # the free fetch takes 1-10 URLs per call
-MONID_HTTP_TIMEOUT_SECONDS = 150  # TinyFish docs: client timeout of at least 150 s
-FETCH_RETRIES = 2
+MONID_PROVIDER = "sft"
+MONID_ENDPOINT = "/free/reddit/subreddit-posts"
+POSTS_PER_SUBREDDIT = 25  # the endpoint's maximum
+MONID_CONCURRENCY = 5
+MONID_HTTP_TIMEOUT_SECONDS = 60  # a call typically takes 5 s
+FETCH_RETRIES = 1  # two passes over 19 feeds stay under 50 calls an hour
 FETCH_RETRY_DELAY_SECONDS = 5
-MONID_RUN_DEADLINE_SECONDS = 180
+MONID_RUN_DEADLINE_SECONDS = 60
 MONID_POLL_INTERVAL_SECONDS = 3
 COOLDOWN_DAYS = 7
 REDDIT_BODY_MAX_CHARS = 2000
-_PERMALINK = re.compile(r"^/r/([^/]+)/comments/([^/]+)")
+_PERMALINK = re.compile(r"/r/([^/]+)/comments/([^/]+)")
 
 
 def _noise_floor(subreddit: str) -> int:
@@ -175,147 +175,101 @@ async def _last_reddit_snapshot(db, url: str) -> dict | None:
     )
 
 
-def _parse_created(raw: str | None) -> str | None:
-    """Reddit renders ``2026-11-09T22:22:35.915000+0000``; keep it ISO-parseable."""
-    if not raw:
-        return None
-    return raw[:-5] + raw[-5:-2] + ":" + raw[-2:] if len(raw) > 5 and raw[-5] in "+-" else raw
+def parse_posts(items: list[dict]) -> list[dict]:
+    """Candidate dicts from one subreddit's ``posts`` list.
 
-
-class _FeedParser(HTMLParser):
-    """Collect each ``<shreddit-post>``'s attributes and its text body, by post id."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.posts: dict[str, dict] = {}
-        self.bodies: dict[str, list[str]] = {}
-        self._body_id: str | None = None
-        self._div_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        values = {key: value or "" for key, value in attrs}
-        if tag == "shreddit-post":
-            self._body_id = None  # a body never outlives its post, even when left open
-            post_id = values.get("id", "")
-            if post_id and post_id not in self.posts:
-                self.posts[post_id] = values
-        elif self._body_id is not None:
-            self._div_depth += tag == "div"
-        elif values.get("property") == "schema:articleBody" and tag == "div":
-            post_id = values.get("about", "")
-            # The cleaned markup repeats fragments; the first body per post wins.
-            if post_id and post_id not in self.bodies:
-                self.bodies[post_id] = []
-                self._body_id, self._div_depth = post_id, 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "shreddit-post":
-            self._body_id = None
-        elif self._body_id is not None and tag == "div":
-            self._div_depth -= 1
-            if self._div_depth == 0:
-                self._body_id = None
-
-    def handle_data(self, data: str) -> None:
-        if self._body_id is not None and data.strip():
-            self.bodies[self._body_id].append(data.strip())
-
-
-def parse_rising_feed(markup: str) -> list[dict]:
-    """Candidate dicts from Reddit's rising-feed markup, one per post.
-
-    The feed carries engagement as attributes of each ``<shreddit-post>``
-    (``score``, ``comment-count``, ``created-timestamp``); posts with no
-    permalink or title cannot be cited and are dropped. Raises ValueError when
-    no post in the markup can be read at all (an empty page or renamed
-    attributes): that is a broken source, not a quiet subreddit.
+    Posts with no title or thread address cannot be cited and are dropped. An
+    empty list is a quiet subreddit. Raises ValueError when there are posts but
+    none can be read (renamed fields): that is a broken source.
     """
-    parser = _FeedParser()
-    parser.feed(markup)
-    results = []
+    results = {}
     readable = 0
-    for post_id, values in parser.posts.items():
-        title = values.get("post-title", "").strip()
-        permalink = values.get("permalink", "").strip()
-        if not title or not permalink:
+    for item in items:
+        try:
+            title = item["title"].strip()
+            identity = _PERMALINK.search(item["url"])
+            upvotes = int(item["likes"])
+            comments = int(item["comments"] or 0)
+        except (AttributeError, KeyError, TypeError, ValueError):
             continue
-        identity = _PERMALINK.match(permalink)
-        if not identity:
+        if not title or not identity:
+            continue
+        readable += 1
+        subreddit = identity[1]
+        if upvotes < _noise_floor(subreddit):
             continue
         # Same canonical form as every earlier post and snapshot (no slug), so
         # cooldown and upvote-delta lookups keep matching history.
-        url = f"https://www.reddit.com/r/{identity[1]}/comments/{identity[2]}"
-        subreddit = values.get("subreddit-name", "").strip() or identity[1]
-        try:
-            upvotes = int(values["score"])
-            comments = int(values.get("comment-count") or 0)
-        except (KeyError, ValueError):
-            continue
-        readable += 1
-        if upvotes < _noise_floor(subreddit):
-            continue
-        link = values.get("content-href", "").strip()
-        body = " ".join(parser.bodies.get(post_id, []))
-        parts = [title, body]
-        if link and "reddit.com" not in link:
-            parts.append(link)
-        description = " ".join(part for part in parts if part)
-        age_hours = _post_age_hours(
-            {"created_at": _parse_created(values.get("created-timestamp"))}
+        url = f"https://www.reddit.com/r/{subreddit}/comments/{identity[2]}"
+        body = (item.get("text") or "").strip()
+        age_hours = _post_age_hours({"created_at": item.get("postedAt")})
+        results[url] = {
+            "url": url,
+            "title": title[:200],
+            "kind": "thread",
+            "description": f"{title} {body}".strip()[:500],
+            "body_text": body[:REDDIT_BODY_MAX_CHARS],
+            "content_href": "",
+            "topics": ["reddit", "ai", subreddit],
+            "subreddit": subreddit,
+            "num_upvotes": upvotes,
+            "num_comments": comments,
+            "age_hours": age_hours,
+            "serp_rank": 1,  # back-compat: no longer SERP, keep field
+            "visibility_score": _visibility_from_upvotes(upvotes, comments),
+            "engagement_velocity": round(upvotes / max(age_hours, 1), 2),
+            "evidence_url": url,
+        }
+    if items and not readable:
+        raise ValueError("no readable posts in the reply")
+    return list(results.values())
+
+
+class _MonidRefused(RuntimeError):
+    """Monid turned the call down (balance, rate limit, outage): do not retry."""
+
+
+def _run_record(response: httpx.Response) -> dict:
+    """The run in a Monid reply.
+
+    A provider's own error arrives with the provider's HTTP status and the run's
+    record; a reply with no record is Monid refusing the call.
+    """
+    try:
+        run = response.json()
+    except ValueError:
+        run = None
+    if not isinstance(run, dict) or not (
+        response.status_code in (200, 202) or "providerResponse" in run
+    ):
+        raise _MonidRefused(
+            f"Monid run refused: HTTP {response.status_code} {response.text[:200]}"
         )
-        results.append(
-            {
-                "url": url,
-                "title": title[:200],
-                "kind": "thread",
-                "description": description[:500],
-                "body_text": body[:REDDIT_BODY_MAX_CHARS],
-                "content_href": link,
-                "topics": ["reddit", "ai", subreddit],
-                "subreddit": subreddit,
-                "num_upvotes": upvotes,
-                "num_comments": comments,
-                "age_hours": age_hours,
-                "serp_rank": 1,  # back-compat: no longer SERP, keep field
-                "visibility_score": _visibility_from_upvotes(upvotes, comments),
-                "engagement_velocity": round(upvotes / max(age_hours, 1), 2),
-                "evidence_url": url,
-            }
-        )
-    if not readable:
-        raise ValueError("no posts in the feed markup")
-    return results
+    return run
 
 
-def _rising_feed_url(subreddit: str) -> str:
-    return f"https://www.reddit.com/svc/shreddit/community-more-posts/rising/?name={subreddit}"
-
-
-async def _monid_free_fetch(client: httpx.AsyncClient, urls: list[str]) -> dict:
-    """Run TinyFish's free fetch through Monid; return its ``{results, errors}``.
+async def _monid_subreddit_posts(client: httpx.AsyncClient, subreddit: str) -> list[dict]:
+    """One subreddit's top posts of the past day, as the endpoint returns them.
 
     Sync providers answer the POST; async ones answer 202 with a run id to
-    poll (monid.ai/docs/api/run). Any refusal (402 balance, BLOCKED,
-    provider error) raises, so the caller counts every URL as failed.
+    poll (monid.ai/docs/api/run).
     """
     headers = {"Authorization": f"Bearer {os.environ['MONID_API_KEY']}"}
     response = await client.post(
         f"{MONID_API_URL}/v1/run",
         headers=headers,
         json={
-            "provider": "tinyfish",
-            "endpoint": "/free/fetch",
+            "provider": MONID_PROVIDER,
+            "endpoint": MONID_ENDPOINT,
             "input": {
-                "urls": urls,
-                "format": "html",
-                "ttl": 0,
-                "include_selectors": ["shreddit-post"],
+                "subreddit": subreddit,
+                "sort": "top",
+                "postedWithin": "yesterday",
+                "limit": POSTS_PER_SUBREDDIT,
             },
         },
     )
-    if response.status_code not in (200, 202):
-        raise RuntimeError(f"Monid run refused: HTTP {response.status_code} {response.text[:200]}")
-    run = response.json()
+    run = _run_record(response)
     if run.get("status") != "COMPLETED" and not run.get("runId"):
         raise RuntimeError(f"Monid run {run.get('status')} without a run id")
     deadline = asyncio.get_running_loop().time() + MONID_RUN_DEADLINE_SECONDS
@@ -324,17 +278,21 @@ async def _monid_free_fetch(client: httpx.AsyncClient, urls: list[str]) -> dict:
             raise RuntimeError(f"Monid run {run.get('runId')} timed out")
         await asyncio.sleep(MONID_POLL_INTERVAL_SECONDS)
         poll = await client.get(f"{MONID_API_URL}/v1/runs/{run['runId']}", headers=headers)
-        if poll.status_code != 200:
-            raise RuntimeError(f"Monid run poll failed: HTTP {poll.status_code}")
-        run = poll.json()
+        run = _run_record(poll)
     provider_status = (run.get("providerResponse") or {}).get("httpStatus") or 200
+    # "Nothing was found": a subreddit with no post in the past day.
+    if run.get("status") == "COMPLETED" and provider_status == 404:
+        return []
     if run.get("status") != "COMPLETED" or provider_status >= 400:
-        raise RuntimeError(
+        error = _MonidRefused if provider_status in (402, 429) else RuntimeError
+        raise error(
             f"Monid run {run.get('runId')} ended {run.get('status')} "
             f"(provider HTTP {provider_status}): {run.get('reason') or ''}".strip()
         )
-    output = run.get("output") or {}
-    return {"results": output.get("results") or [], "errors": output.get("errors") or []}
+    posts = (run.get("output") or {}).get("posts")
+    if not isinstance(posts, list):
+        raise RuntimeError(f"Monid run {run.get('runId')} returned no post list")
+    return posts
 
 
 # Why the last fetch was degraded; main.py fails the run on it after publishing.
@@ -346,58 +304,55 @@ async def _fetch_all_subreddits(
 ) -> tuple[list[dict], list[str], set[str]]:
     """Parsed posts, one failure message per failed subreddit, and the subreddits read.
 
-    Reddit answers 403 for a different set of feeds on different days, and the
-    free fetch counts only successful URLs, so a URL that came back as a per-URL
-    error gets ``FETCH_RETRIES`` more passes. A call Monid refuses outright
-    (402, 429, outage) is not retried: the allowance or the service is gone.
+    A subreddit whose run failed gets ``FETCH_RETRIES`` more passes. A call
+    Monid refuses outright (402, 429, outage) is not retried: the allowance or
+    the service is gone.
     """
-    urls = {_rising_feed_url(name): name for name in SUBREDDITS}
-    pending = list(urls)
     posts: list[dict] = []
     failures: dict[str, str] = {}
     read: set[str] = set()
+    returned = 0
+    limit = asyncio.Semaphore(MONID_CONCURRENCY)
+    pending = list(SUBREDDITS)
+
+    async def fetch(name: str, retry: list[str]) -> None:
+        nonlocal returned
+        try:
+            async with limit:
+                items = await _monid_subreddit_posts(client, name)
+            posts.extend(parse_posts(items))
+        except _MonidRefused as error:
+            failures[name] = f"r/{name}: {error}"
+            return
+        except (httpx.HTTPError, RuntimeError, ValueError) as error:
+            failures[name] = f"r/{name}: {error}"
+            retry.append(name)
+            return
+        returned += len(items)
+        failures.pop(name, None)
+        read.add(name)
+
     for attempt in range(1 + FETCH_RETRIES):
         if attempt:
             await asyncio.sleep(FETCH_RETRY_DELAY_SECONDS)
         retry: list[str] = []
-        for i in range(0, len(pending), MONID_FETCH_BATCH):
-            batch = pending[i : i + MONID_FETCH_BATCH]
-            try:
-                output = await _monid_free_fetch(client, batch)
-            except (httpx.HTTPError, RuntimeError, ValueError) as error:
-                for u in batch:
-                    failures[u] = f"r/{urls[u]}: {error}"
-                continue
-            for error in output["errors"]:
-                u = error.get("url")
-                failures[u] = (
-                    f"r/{urls.get(u, u)}: {error.get('error')} {error.get('status') or ''}"
-                ).strip()
-                if u in urls:
-                    retry.append(u)
-            for result in output["results"]:
-                u = result.get("url")
-                name = urls.get(u, u)
-                try:
-                    posts.extend(parse_rising_feed(result.get("text") or ""))
-                except ValueError as error:
-                    failures[u] = f"r/{name}: {error}"
-                    continue
-                failures.pop(u, None)
-                read.add(name)
+        await asyncio.gather(*(fetch(name, retry) for name in pending))
         pending = retry
         if not pending:
             break
+    # One quiet subreddit is normal; every one of them empty is a broken source.
+    if read and not returned:
+        failures.update({name: f"r/{name}: no posts" for name in read})
+        read.clear()
     return posts, list(failures.values()), read
 
 
 async def fetch_reddit_candidates(
     max_results: int = 10, db=None, client: httpx.AsyncClient | None = None
 ) -> list[dict]:
-    """Discover trending Reddit AI posts from each subreddit's rising feed.
+    """Discover trending Reddit AI posts from each subreddit's past day.
 
-    Fetches through Monid's free TinyFish fetch ($0, 1,000 URLs/day), two
-    calls of at most 10 feeds. Skips Reddit threads that were posted
+    One free Monid call per subreddit (200 a day). Skips Reddit threads that were posted
     (published as HypeRadar posts) in the last ``COOLDOWN_DAYS`` days. When
     *db* is not provided, connects via ``_get_db()``.
     """

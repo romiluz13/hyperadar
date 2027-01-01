@@ -1,11 +1,9 @@
-"""Tests for the Reddit source: Monid free fetch transport, parsing, cooldown, gate."""
+"""Tests for the Reddit source: Monid free Reddit endpoint, parsing, cooldown, gate."""
 
-import html
 import importlib.util
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -27,54 +25,34 @@ def _monid_key(monkeypatch):
     monkeypatch.setenv("MONID_API_KEY", "monid_test_key")
 
 
-def shreddit_post(
+def reddit_post(
     post_id: str,
     title: str = "Test post",
     score: int = 100,
     comments: int = 10,
     subreddit: str = "LocalLLaMA",
     created: datetime | None = None,
-    content_href: str | None = None,
     body: str | None = None,
-) -> str:
-    """One feed entry the way Reddit's rising feed renders it (2026-11-10 probe)."""
-    attrs = {
+) -> dict:
+    """One item of the endpoint's ``posts`` list (2027-01-01 live run)."""
+    return {
+        "id": post_id,
+        "url": f"https://www.reddit.com/r/{subreddit}/comments/{post_id}/some_slug/",
         "author": "someone",
-        "author-id": "t2_author",
-        "comment-count": str(comments),
-        "id": f"t3_{post_id}",
-        "permalink": f"/r/{subreddit}/comments/{post_id}/some_slug/",
-        "post-title": title,
-        "score": str(score),
-        "subreddit-name": subreddit,
+        "title": title,
+        "subreddit": subreddit,
+        "text": body,
+        "likes": score,
+        "comments": comments,
+        "postedAt": created.strftime("%Y-%m-%dT%H:%M:%S.000Z") if created else None,
     }
-    if created is not None:
-        attrs["created-timestamp"] = created.strftime("%Y-%m-%dT%H:%M:%S.%f+0000")
-    if content_href is not None:
-        attrs["content-href"] = content_href
-    rendered = " ".join(f'{k}="{html.escape(v)}"' for k, v in attrs.items())
-    # The real markup repeats post identity on nested helper elements; the
-    # parser must count each post once.
-    text_body = (
-        f'<shreddit-post-text-body post-id="t3_{post_id}" slot="text-body"><a slot="text-body">'
-        f'<div class="overflow-hidden"><div about="t3_{post_id}" property="schema:articleBody">'
-        f"<p>{html.escape(body)}</p><div><p>(nested)</p></div></div></div></a>"
-        "</shreddit-post-text-body>"
-        if body is not None
-        else ""
-    )
-    return (
-        f"<shreddit-post {rendered}><shreddit-post-overflow-menu "
-        f'post-id="t3_{post_id}" permalink="{attrs["permalink"]}" score="{score}">'
-        f"</shreddit-post-overflow-menu>{text_body}</shreddit-post>"
-    )
 
 
-def monid_client(page_for, calls: list | None = None, run_status=None):
-    """A Monid API double: POST /v1/run answers the free TinyFish fetch synchronously.
+def monid_client(posts_for, calls: list | None = None, run_status=None):
+    """A Monid API double: POST /v1/run answers the free Reddit endpoint synchronously.
 
-    ``page_for(subreddit)`` returns feed markup, or a dict like
-    ``{"error": "target_http_error", "status": 403}`` for a per-URL failure.
+    ``posts_for(subreddit)`` returns that subreddit's posts, or an int for the
+    provider's own HTTP error.
     """
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -82,26 +60,51 @@ def monid_client(page_for, calls: list | None = None, run_status=None):
             calls.append(request)
         if run_status is not None:
             return run_status(request)
-        body = json.loads(request.content)
-        results, errors = [], []
-        for url in body["input"]["urls"]:
-            name = parse_qs(urlparse(url).query)["name"][0]
-            page = page_for(name)
-            if isinstance(page, dict):
-                errors.append({"url": url, **page})
-            else:
-                results.append({"url": url, "text": page})
+        name = asked(request)
+        posts = posts_for(name)
+        if isinstance(posts, int):
+            return provider_error(posts)
         return httpx.Response(
             200,
             json={
                 "runId": "run-1",
                 "status": "COMPLETED",
                 "providerResponse": {"httpStatus": 200},
-                "output": {"results": results, "errors": errors},
+                "output": {"subreddit": name, "posts": posts},
             },
         )
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def provider_error(status: int) -> httpx.Response:
+    """Monid answers with the provider's own status and the run's record."""
+    return httpx.Response(
+        status,
+        json={
+            "runId": "run-1",
+            "status": "COMPLETED",
+            "outcome": "FAILED",
+            "output": None,
+            "providerResponse": {"httpStatus": status},
+        },
+    )
+
+
+def asked(request: httpx.Request) -> str:
+    return json.loads(request.content)["input"]["subreddit"]
+
+
+def completed(posts) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "runId": "r",
+            "status": "COMPLETED",
+            "providerResponse": {"httpStatus": None},
+            "output": {"posts": posts},
+        },
+    )
 
 
 def fresh(hours: float = 1) -> datetime:
@@ -122,15 +125,17 @@ def test_normalize_reddit_url_strips_query_params():
     )
 
 
-def test_feed_parser_reads_each_post_once_with_engagement():
+def test_posts_are_read_once_each_with_engagement():
     source = load_source()
-    created = datetime(2026, 11, 9, 22, 22, 35, tzinfo=timezone.utc)
-    markup = shreddit_post(
+    created = fresh(2)
+    first_post = reddit_post(
         "1xs5pkl", title='Is it "biased" & open?', score=254, comments=167,
-        created=created, content_href="https://github.com/acme/tool",
-    ) + shreddit_post("1xs3y17", score=238, comments=82, created=created)
+        created=created, body="Built on acme/agentkit",
+    )
 
-    posts = source.parse_rising_feed(markup)
+    posts = source.parse_posts(
+        [first_post, first_post, reddit_post("1xs3y17", score=238, created=created)]
+    )
 
     assert [p["url"] for p in posts] == [
         "https://www.reddit.com/r/LocalLLaMA/comments/1xs5pkl",
@@ -142,88 +147,47 @@ def test_feed_parser_reads_each_post_once_with_engagement():
     assert first["num_comments"] == 167
     assert first["subreddit"] == "LocalLLaMA"
     assert first["evidence_url"] == first["url"]
-    # Link posts carry their target into the corroboration corpus text.
-    assert "https://github.com/acme/tool" in first["description"]
+    assert first["body_text"] == "Built on acme/agentkit"
+    assert first["description"] == 'Is it "biased" & open? Built on acme/agentkit'
+    assert first["age_hours"] == pytest.approx(2, abs=0.1)
+    # The endpoint does not say where a link post points.
+    assert first["content_href"] == ""
 
 
-def test_feed_parser_skips_posts_without_identity():
+def test_a_post_without_a_body_keeps_an_empty_one():
     source = load_source()
-    markup = (
-        '<shreddit-post id="t3_x" post-title="No permalink" score="50"></shreddit-post>'
-        '<shreddit-post id="t3_y" permalink="/r/a/comments/y/s/" score="50"></shreddit-post>'
-        + shreddit_post("good", created=fresh())
-    )
-    assert [p["url"] for p in source.parse_rising_feed(markup)] == [
-        "https://www.reddit.com/r/LocalLLaMA/comments/good"
-    ]
+    [post] = source.parse_posts([reddit_post("i1", title="Image post", created=fresh())])
+    assert post["body_text"] == ""
+    assert post["description"] == "Image post"
 
 
-def test_feed_parser_keeps_the_post_body_for_the_corpus():
+def test_the_stored_body_is_capped():
     source = load_source()
-    markup = shreddit_post(
-        "b1", title="New tool", body="Built on acme/agentkit, try it", created=fresh()
-    )
-
-    [post] = source.parse_rising_feed(markup)
-
-    assert post["description"].startswith("New tool")
-    assert "Built on acme/agentkit, try it" in post["description"]
-    assert "(nested)" in post["description"]
-
-
-def test_feed_parser_keeps_the_body_and_link_as_their_own_fields():
-    """The digest's Reddit gate reads the self-text and the link apart (ticket 06)."""
-    source = load_source()
-    markup = shreddit_post(
-        "s1", title="Self post", body="Long self text", created=fresh()
-    ) + shreddit_post(
-        "i1", title="Image post", content_href="https://i.redd.it/560sypctfn3i1.png",
-        created=fresh(),
-    )
-
-    posts = {p["title"]: p for p in source.parse_rising_feed(markup)}
-
-    assert posts["Self post"]["body_text"] == "Long self text (nested)"
-    assert posts["Self post"]["content_href"] == ""
-    assert posts["Image post"]["body_text"] == ""
-    assert posts["Image post"]["content_href"] == "https://i.redd.it/560sypctfn3i1.png"
-
-
-def test_feed_parser_caps_the_stored_body():
-    source = load_source()
-    [post] = source.parse_rising_feed(
-        shreddit_post("long", body="word " * 1000, created=fresh())
-    )
+    [post] = source.parse_posts([reddit_post("long", body="word " * 1000, created=fresh())])
     assert len(post["body_text"]) == source.REDDIT_BODY_MAX_CHARS
 
 
-def test_feed_parser_keeps_every_post_when_a_body_is_left_open():
-    """A truncated body must not swallow the posts after it."""
+def test_posts_without_identity_are_skipped():
     source = load_source()
-    unclosed = (
-        '<shreddit-post id="t3_a" post-title="First" permalink="/r/LocalLLaMA/comments/a/s/" '
-        'score="50"><div about="t3_a" property="schema:articleBody"><p>cut off'
-    )
-    markup = unclosed + shreddit_post("b", title="Second", body="own body", created=fresh())
-
-    posts = {p["title"]: p for p in source.parse_rising_feed(markup)}
-
-    assert set(posts) == {"First", "Second"}
-    assert "Second" not in posts["First"]["description"]
-    assert "own body" in posts["Second"]["description"]
+    nameless = {**reddit_post("x"), "title": ""}
+    unlinked = {**reddit_post("y"), "url": "https://example.com/y"}
+    posts = source.parse_posts([nameless, unlinked, reddit_post("good", created=fresh())])
+    assert [p["url"] for p in posts] == ["https://www.reddit.com/r/LocalLLaMA/comments/good"]
 
 
-def test_feed_parser_rejects_a_feed_whose_posts_lost_their_attributes():
-    """Reddit renaming score/title/permalink must read as a broken source, not a quiet day."""
+def test_posts_that_lost_their_fields_are_a_broken_source():
+    """A renamed score or title must read as a broken source, not a quiet day."""
     source = load_source()
-    markup = '<shreddit-post id="t3_a" title="Renamed" href="/r/a/comments/a/s/"></shreddit-post>'
-    with pytest.raises(ValueError, match="no posts in the feed markup"):
-        source.parse_rising_feed(markup)
+    renamed = reddit_post("a")
+    renamed["score"] = renamed.pop("likes")
+    with pytest.raises(ValueError, match="no readable posts"):
+        source.parse_posts([renamed])
 
 
-def test_feed_parser_keeps_a_quiet_feed_below_the_noise_floor():
+def test_a_quiet_subreddit_is_not_a_failure():
     source = load_source()
-    assert source.parse_rising_feed(shreddit_post("q", score=3, created=fresh())) == []
+    assert source.parse_posts([]) == []
+    assert source.parse_posts([reddit_post("q", score=3)]) == []
 
 
 def test_launch_subreddits_are_read_alongside_the_originals():
@@ -233,87 +197,55 @@ def test_launch_subreddits_are_read_alongside_the_originals():
     assert len(source.SUBREDDITS) == len(set(source.SUBREDDITS))
 
 
-def test_feed_parser_keeps_small_launch_posts_in_launch_subreddits_only():
+def test_small_launch_posts_are_kept_in_launch_subreddits_only():
     """A 3-upvote launch in r/mcp can corroborate a repo; the same post in a
     large general subreddit is still noise."""
     source = load_source()
     for name in ("mcp", "OpenSourceAI", "ollama"):
-        kept = source.parse_rising_feed(
-            shreddit_post("l", score=3, subreddit=name, created=fresh())
-        )
+        kept = source.parse_posts([reddit_post("l", score=3, subreddit=name)])
         assert [p["num_upvotes"] for p in kept] == [3]
-    assert (
-        source.parse_rising_feed(
-            shreddit_post("n", score=9, subreddit="LocalLLaMA", created=fresh())
-        )
-        == []
-    )
-    assert (
-        source.parse_rising_feed(
-            shreddit_post("z", score=0, subreddit="mcp", created=fresh())
-        )
-        == []
-    )
-
-
-def test_parse_created_tolerates_a_short_timestamp():
-    source = load_source()
-    assert source._parse_created("2026") == "2026"
+    assert source.parse_posts([reddit_post("n", score=9)]) == []
+    assert source.parse_posts([reddit_post("z", score=0, subreddit="mcp")]) == []
 
 
 @pytest.mark.asyncio
-async def test_fetch_asks_monid_free_fetch_for_every_rising_feed():
+async def test_fetch_asks_the_free_endpoint_for_each_subreddits_day():
     source = load_source()
     calls = []
     client = monid_client(
-        lambda name: shreddit_post(f"p{name}", subreddit=name, created=fresh()), calls
+        lambda name: [reddit_post(f"p{name}", subreddit=name, created=fresh())], calls
     )
 
     await source.fetch_reddit_candidates(max_results=50, db=FakeDb(), client=client)
 
-    assert len(calls) == 2  # 19 subreddits, at most 10 URLs per free call
-    requested = []
-    for request in calls:
-        assert str(request.url) == "https://api.monid.ai/v1/run"
-        assert request.headers["authorization"] == "Bearer monid_test_key"
-        body = json.loads(request.content)
-        assert body["provider"] == "tinyfish"
-        assert body["endpoint"] == "/free/fetch"
-        assert body["input"]["ttl"] == 0
-        assert body["input"]["format"] == "html"
-        assert body["input"]["include_selectors"] == ["shreddit-post"]
-        assert len(body["input"]["urls"]) <= 10
-        requested.extend(body["input"]["urls"])
-    assert sorted(requested) == sorted(
-        f"https://www.reddit.com/svc/shreddit/community-more-posts/rising/?name={s}"
-        for s in source.SUBREDDITS
-    )
+    assert sorted(asked(c) for c in calls) == sorted(source.SUBREDDITS)
+    request = calls[0]
+    assert str(request.url) == "https://api.monid.ai/v1/run"
+    assert request.headers["authorization"] == "Bearer monid_test_key"
+    body = json.loads(request.content)
+    assert body["provider"] == "sft"
+    assert body["endpoint"] == "/free/reddit/subreddit-posts"
+    assert body["input"] == {
+        "subreddit": body["input"]["subreddit"],
+        "sort": "top",
+        "postedWithin": "yesterday",
+        "limit": 25,
+    }
 
 
 @pytest.mark.asyncio
 async def test_fetch_polls_an_async_run_until_it_completes():
     source = load_source()
-    monkey_page = shreddit_post("async1", score=300, comments=40, created=fresh())
+    page = [reddit_post("async1", score=300, comments=40, created=fresh())]
     polls = []
-    batch_urls = []
 
     def run_status(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
-            batch_urls[:] = json.loads(request.content)["input"]["urls"]
             return httpx.Response(202, json={"runId": "r-async", "status": "RUNNING"})
         polls.append(str(request.url))
         if len(polls) < 2:
             return httpx.Response(200, json={"runId": "r-async", "status": "RUNNING"})
-        results = [{"url": u, "text": monkey_page} for u in batch_urls]
-        return httpx.Response(
-            200,
-            json={
-                "runId": "r-async",
-                "status": "COMPLETED",
-                "providerResponse": {"httpStatus": 200},
-                "output": {"results": results, "errors": []},
-            },
-        )
+        return completed(page)
 
     source.MONID_POLL_INTERVAL_SECONDS = 0
     client = monid_client(None, run_status=run_status)
@@ -355,8 +287,8 @@ async def test_fetch_requires_the_monid_key(monkeypatch):
 @pytest.mark.asyncio
 async def test_fetch_raises_when_every_subreddit_fetch_fails():
     source = load_source()
-    client = monid_client(lambda _name: {"error": "target_http_error", "status": 403})
-    with pytest.raises(RuntimeError, match="Reddit source down.*target_http_error"):
+    client = monid_client(lambda _name: 403)
+    with pytest.raises(RuntimeError, match="Reddit source down.*provider HTTP 403"):
         await source.fetch_reddit_candidates(max_results=10, db=FakeDb(), client=client)
 
 
@@ -374,35 +306,26 @@ async def test_fetch_raises_when_monid_refuses_the_call():
 
 
 @pytest.mark.asyncio
-async def test_fetch_raises_when_no_feed_parses_any_post():
-    """Reddit changing its markup must fail loudly, not look like a quiet day."""
+async def test_fetch_raises_when_every_feed_lost_its_fields():
     source = load_source()
-    client = monid_client(lambda _name: "<div>new markup</div>")
-    with pytest.raises(RuntimeError, match="Reddit source down"):
-        await source.fetch_reddit_candidates(max_results=10, db=FakeDb(), client=client)
+    client = monid_client(lambda _name: [{"headline": "renamed"}])
+    with pytest.raises(RuntimeError, match="Reddit source down.*no readable posts"):
+        await source.fetch_reddit_candidates(db=FakeDb(), client=client)
 
 
 @pytest.mark.asyncio
-async def test_fetch_raises_when_every_feed_lost_its_attributes():
+async def test_fetch_raises_when_every_subreddit_comes_back_empty():
+    """One quiet subreddit is normal; nineteen at once is a broken source."""
     source = load_source()
-    client = monid_client(
-        lambda name: f'<shreddit-post id="t3_{name}" title="Renamed"></shreddit-post>'
-    )
+    client = monid_client(lambda _name: [])
     with pytest.raises(RuntimeError, match="Reddit source down"):
         await source.fetch_reddit_candidates(db=FakeDb(), client=client)
 
 
 @pytest.mark.asyncio
-async def test_fetch_raises_when_monid_returns_no_result_for_any_url():
+async def test_fetch_counts_a_reply_without_a_post_list_as_a_failure():
     source = load_source()
-
-    def empty(request):
-        return httpx.Response(
-            200,
-            json={"runId": "r", "status": "COMPLETED", "output": {"results": [], "errors": []}},
-        )
-
-    client = monid_client(None, run_status=empty)
+    client = monid_client(None, run_status=lambda _r: completed(None))
     with pytest.raises(RuntimeError, match="Reddit source down"):
         await source.fetch_reddit_candidates(db=FakeDb(), client=client)
 
@@ -423,40 +346,25 @@ async def test_fetch_counts_a_malformed_monid_reply_as_a_failed_fetch():
 @pytest.mark.asyncio
 async def test_fetch_accepts_a_completed_run_with_a_null_provider_status():
     source = load_source()
-
-    def null_status(request):
-        body = json.loads(request.content)
-        results = [
-            {"url": u, "text": shreddit_post(f"n{i}", created=fresh())}
-            for i, u in enumerate(body["input"]["urls"])
-        ]
-        return httpx.Response(
-            200,
-            json={
-                "runId": "r",
-                "status": "COMPLETED",
-                "providerResponse": {"httpStatus": None},
-                "output": {"results": results, "errors": []},
-            },
-        )
-
-    client = monid_client(None, run_status=null_status)
+    client = monid_client(
+        None, run_status=lambda _r: completed([reddit_post("n", created=fresh())])
+    )
     posts = await source.fetch_reddit_candidates(max_results=50, db=FakeDb(), client=client)
     assert posts
 
 
 def _failing_some(source, failing: int):
-    """LocalLLaMA has one hot post; ``failing`` other subreddits time out."""
+    """LocalLLaMA has one hot post; ``failing`` other subreddits answer 503."""
     down = set(source.SUBREDDITS[1 : 1 + failing])
 
-    def page_for(name: str):
+    def posts_for(name: str):
         if name == "LocalLLaMA":
-            return shreddit_post("ok", score=200, comments=20, created=fresh())
+            return [reddit_post("ok", score=200, comments=20, created=fresh())]
         if name in down:
-            return {"error": "timeout"}
-        return shreddit_post(f"p{name}", score=5, subreddit=name, created=fresh())
+            return 503
+        return [reddit_post(f"p{name}", score=5, subreddit=name, created=fresh())]
 
-    return monid_client(page_for)
+    return monid_client(posts_for)
 
 
 @pytest.mark.asyncio
@@ -512,14 +420,14 @@ def test_a_mostly_blocked_run_still_ends_as_a_failure(monkeypatch, alerts, exits
 async def test_small_launch_post_is_snapshotted_for_corroboration_but_not_published():
     source = load_source()
     db = FakeDb()
-    page = shreddit_post(
+    page = [reddit_post(
         "tiny",
         title="I built github.com/owner/tool",
         score=4,
         comments=2,
         subreddit="mcp",
         created=fresh(),
-    )
+    )]
 
     candidates = await source.fetch_reddit_candidates(
         max_results=10, db=db, client=monid_client(lambda _n: page)
@@ -536,13 +444,13 @@ async def test_small_launch_posts_do_not_lower_the_bar_for_their_neighbours():
     """Snapshot-only posts (1-9 upvotes) must stay out of the subreddit baseline,
     or an ordinary 22-upvote r/mcp post looks like a 3x breakout against them."""
     source = load_source()
-    candidate = shreddit_post(
+    candidate = [reddit_post(
         "ok", title="A tool", score=22, comments=4, subreddit="mcp", created=fresh(10)
-    )
-    peers = "".join(
-        shreddit_post(f"tiny{i}", score=2, subreddit="mcp", created=fresh(10))
+    )]
+    peers = [
+        reddit_post(f"tiny{i}", score=2, subreddit="mcp", created=fresh(10))
         for i in range(4)
-    )
+    ]
 
     alone = await source.fetch_reddit_candidates(
         max_results=10, db=FakeDb(), client=monid_client(lambda _n: candidate)
@@ -556,52 +464,46 @@ async def test_small_launch_posts_do_not_lower_the_bar_for_their_neighbours():
 
 @pytest.mark.asyncio
 async def test_fetch_retries_only_the_failed_subreddits_within_the_run():
-    """Reddit 403s a different set of feeds each day (7-11 of 16 on 2026-11-12..18),
-    so the failed URLs get another pass; failures are not counted by the free tier."""
     source = load_source()
     calls = []
     attempts = {"LocalLLaMA": 0}
 
-    def page_for(name: str):
+    def posts_for(name: str):
         if name == "LocalLLaMA":
             attempts["LocalLLaMA"] += 1
             if attempts["LocalLLaMA"] == 1:
-                return {"error": "target_http_error", "status": 403}
-            return shreddit_post("back", score=300, comments=30, created=fresh())
-        return shreddit_post(f"p{name}", score=5, subreddit=name, created=fresh())
+                return 502
+            return [reddit_post("back", score=300, comments=30, created=fresh())]
+        return [reddit_post(f"p{name}", score=5, subreddit=name, created=fresh())]
 
     candidates = await source.fetch_reddit_candidates(
-        max_results=10,
-        db=FakeDb(),
-        client=monid_client(page_for, calls),
+        max_results=10, db=FakeDb(), client=monid_client(posts_for, calls)
     )
 
     assert "https://www.reddit.com/r/LocalLLaMA/comments/back" in [
         c["url"] for c in candidates
     ]
-    retry_urls = json.loads(calls[-1].content)["input"]["urls"]
-    assert retry_urls == [source._rising_feed_url("LocalLLaMA")]
+    assert len(calls) == len(source.SUBREDDITS) + 1
+    assert asked(calls[-1]) == "LocalLLaMA"
 
 
 @pytest.mark.asyncio
-async def test_fetch_stops_retrying_after_two_extra_passes():
+async def test_fetch_stops_retrying_after_one_extra_pass():
+    """The free tier allows 50 calls an hour: one retry pass keeps a run under it."""
     source = load_source()
     calls = []
 
-    def page_for(name: str):
+    def posts_for(name: str):
         if name == "LocalLLaMA":
-            return {"error": "target_http_error", "status": 403}
-        return shreddit_post(f"p{name}", score=5, subreddit=name, created=fresh())
+            return 502
+        return [reddit_post(f"p{name}", score=5, subreddit=name, created=fresh())]
 
     await source.fetch_reddit_candidates(
-        max_results=10, db=FakeDb(), client=monid_client(page_for, calls)
+        max_results=10, db=FakeDb(), client=monid_client(posts_for, calls)
     )
 
-    assert len(calls) == 2 + source.FETCH_RETRIES  # two batches, then one call per retry pass
-    for retry in calls[2:]:
-        assert json.loads(retry.content)["input"]["urls"] == [
-            source._rising_feed_url("LocalLLaMA")
-        ]
+    assert [asked(c) for c in calls].count("LocalLLaMA") == 2
+    assert 2 * len(source.SUBREDDITS) <= 50
 
 
 @pytest.mark.asyncio
@@ -610,21 +512,54 @@ async def test_a_refused_monid_call_is_not_retried():
     source = load_source()
     calls = []
     client = monid_client(
-        lambda _n: "", calls, run_status=lambda _r: httpx.Response(402, text="no credits")
+        None, calls, run_status=lambda _r: httpx.Response(429, text="rate limited")
     )
 
-    with pytest.raises(RuntimeError, match="Reddit source down"):
+    with pytest.raises(RuntimeError, match="Reddit source down.*429"):
         await source.fetch_reddit_candidates(max_results=10, db=FakeDb(), client=client)
 
-    assert len(calls) == 2
+    assert len(calls) == len(source.SUBREDDITS)
+
+
+@pytest.mark.asyncio
+async def test_a_subreddit_with_no_posts_in_the_day_is_quiet_not_failed():
+    """The endpoint answers 404 when the past day has nothing (r/softwarearchitecture)."""
+    source = load_source()
+    calls = []
+
+    def posts_for(name: str):
+        if name == "softwarearchitecture":
+            return 404
+        return [reddit_post(f"p{name}", score=5, subreddit=name, created=fresh())]
+
+    _posts, failures, read = await source._fetch_all_subreddits(
+        monid_client(posts_for, calls)
+    )
+
+    assert failures == []
+    assert read == set(source.SUBREDDITS)
+    assert len(calls) == len(source.SUBREDDITS)
+
+
+@pytest.mark.asyncio
+async def test_the_providers_rate_limit_is_not_retried():
+    source = load_source()
+    calls = []
+
+    with pytest.raises(RuntimeError, match="Reddit source down.*429"):
+        await source.fetch_reddit_candidates(
+            db=FakeDb(), client=monid_client(lambda _n: 429, calls)
+        )
+
+    assert len(calls) == len(source.SUBREDDITS)
 
 
 @pytest.mark.asyncio
 async def test_cooldown_skips_recently_posted_threads():
     source = load_source()
-    page = shreddit_post("old", title="Old thread", score=200, created=fresh()) + shreddit_post(
+    page = [reddit_post("old", title="Old thread", score=200, created=fresh()), reddit_post(
         "new", title="Recent thread", score=500, created=fresh()
-    )
+    )]
     recent_permalink = "https://www.reddit.com/r/LocalLLaMA/comments/new"
     db = FakeDb(
         url_to_post={
@@ -644,7 +579,7 @@ async def test_cooldown_skips_recently_posted_threads():
 @pytest.mark.asyncio
 async def test_cooldown_keeps_threads_posted_7_or_more_days_ago():
     source = load_source()
-    page = shreddit_post("abc", score=150, subreddit="MachineLearning", created=fresh())
+    page = [reddit_post("abc", score=150, subreddit="MachineLearning", created=fresh())]
     permalink = "https://www.reddit.com/r/MachineLearning/comments/abc"
     db = FakeDb(
         url_to_post={permalink: {"postedAt": datetime.now(timezone.utc) - timedelta(days=7)}}
@@ -660,9 +595,10 @@ async def test_cooldown_keeps_threads_posted_7_or_more_days_ago():
 @pytest.mark.asyncio
 async def test_engagement_velocity_is_computed_and_sorted():
     source = load_source()
-    page = shreddit_post("a", score=100, comments=50, created=fresh(1)) + shreddit_post(
-        "b", score=500, comments=50, created=fresh(2)
-    )
+    page = [
+        reddit_post("a", score=100, comments=50, created=fresh(1)),
+        reddit_post("b", score=500, comments=50, created=fresh(2)),
+    ]
 
     candidates = await source.fetch_reddit_candidates(
         max_results=10, db=FakeDb(), client=monid_client(lambda _n: page)
@@ -676,7 +612,7 @@ async def test_engagement_velocity_is_computed_and_sorted():
 @pytest.mark.asyncio
 async def test_engagement_velocity_falls_back_to_1_hour():
     source = load_source()
-    page = shreddit_post("fb", score=42, created=None)
+    page = [reddit_post("fb", score=42, created=None)]
 
     candidates = await source.fetch_reddit_candidates(
         max_results=10, db=FakeDb(), client=monid_client(lambda _n: page)
@@ -690,9 +626,10 @@ async def test_engagement_velocity_falls_back_to_1_hour():
 async def test_gate_rejects_below_noise_floor():
     """A 15-upvote post passes the fetch's 10-upvote filter but fails the gate."""
     source = load_source()
-    page = shreddit_post("hot", score=5000, comments=500, created=fresh()) + shreddit_post(
-        "noisy", score=15, comments=0, created=fresh()
-    )
+    page = [
+        reddit_post("hot", score=5000, comments=500, created=fresh()),
+        reddit_post("noisy", score=15, comments=0, created=fresh()),
+    ]
 
     candidates = await source.fetch_reddit_candidates(
         max_results=10, db=FakeDb(), client=monid_client(lambda _n: page)
@@ -706,7 +643,7 @@ async def test_gate_rejects_below_noise_floor():
 @pytest.mark.asyncio
 async def test_gate_rejects_below_heat_threshold():
     source = load_source()
-    page = shreddit_post("lw", title="Lukewarm", score=20, comments=1, created=fresh())
+    page = [reddit_post("lw", title="Lukewarm", score=20, comments=1, created=fresh())]
 
     candidates = await source.fetch_reddit_candidates(
         max_results=10, db=FakeDb(), client=monid_client(lambda _n: page)

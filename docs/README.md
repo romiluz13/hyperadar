@@ -14,7 +14,7 @@ governed on-demand workflow.
 - **Evidence and memory:** MongoDB Atlas collections, time-series observations,
   Vector Search, and per-run `agent_runs` records.
 - **Operations:** Port catalog entities and an admin-only Port Workflow.
-- **Sources:** GitHub API, Reddit through Monid's free TinyFish fetch (ADR 0006),
+- **Sources:** GitHub API, Reddit through Monid's free Reddit endpoint (ADR 0006),
   YouTube Data API v3, and Hacker News.
 
 The repository defines the challenge Port Workflow and its end-to-end path.

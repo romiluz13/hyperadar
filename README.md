@@ -15,7 +15,7 @@ MongoDB Atlas hybrid search.**
 flowchart TD
     subgraph sources["Sources"]
         GH["GitHub API\nGitHub trending"]
-        RD["Reddit\nMonid free fetch (TinyFish)"]
+        RD["Reddit\nMonid free Reddit endpoint"]
         YT["YouTube\nyt-dlp channel-scoped"]
         HN["Hacker News\nAlgolia + GitHub"]
         COM["AI Agents Community\nRomBot corpus"]
