@@ -21,7 +21,13 @@ from datetime import datetime, timezone
 
 import httpx
 
-from _shared.heat import compute_heat_score, should_publish_heat
+from _shared.heat import (
+    REDDIT_MIN_BODY_CHARS,
+    REDDIT_MIN_COMMENTS,
+    REDDIT_MIN_UPVOTES,
+    compute_heat_score,
+    should_publish_heat,
+)
 from _shared.mongo import _get_db
 
 # Target subreddits for AI developer discourse.
@@ -62,7 +68,7 @@ FETCH_RETRY_DELAY_SECONDS = 5
 MONID_RUN_DEADLINE_SECONDS = 60
 MONID_POLL_INTERVAL_SECONDS = 3
 COOLDOWN_DAYS = 7
-REDDIT_BODY_MAX_CHARS = 2000
+REDDIT_BODY_MAX_CHARS = 1000
 _PERMALINK = re.compile(r"/r/([^/]+)/comments/([^/]+)")
 
 
@@ -70,6 +76,13 @@ def _noise_floor(subreddit: str) -> int:
     if subreddit.lower() in {name.lower() for name in LAUNCH_SUBREDDITS}:
         return LAUNCH_NOISE_FLOOR
     return DEFAULT_NOISE_FLOOR
+
+
+def _meets_digest_bar(post: dict) -> bool:
+    return (
+        post["num_upvotes"] >= REDDIT_MIN_UPVOTES
+        and post["num_comments"] >= REDDIT_MIN_COMMENTS
+    )
 
 
 def _visibility_from_upvotes(upvotes: int, comments: int) -> float:
@@ -272,10 +285,7 @@ async def _monid_subreddit_posts(client: httpx.AsyncClient, subreddit: str) -> l
     run = _run_record(response)
     if run.get("status") != "COMPLETED" and not run.get("runId"):
         raise RuntimeError(f"Monid run {run.get('status')} without a run id")
-    deadline = asyncio.get_running_loop().time() + MONID_RUN_DEADLINE_SECONDS
     while run.get("status") in ("READY", "RUNNING", "STOPPING"):
-        if asyncio.get_running_loop().time() > deadline:
-            raise RuntimeError(f"Monid run {run.get('runId')} timed out")
         await asyncio.sleep(MONID_POLL_INTERVAL_SECONDS)
         poll = await client.get(f"{MONID_API_URL}/v1/runs/{run['runId']}", headers=headers)
         run = _run_record(poll)
@@ -319,15 +329,24 @@ async def _fetch_all_subreddits(
         nonlocal returned
         try:
             async with limit:
-                items = await _monid_subreddit_posts(client, name)
+                items = await asyncio.wait_for(
+                    _monid_subreddit_posts(client, name), MONID_RUN_DEADLINE_SECONDS
+                )
             posts.extend(parse_posts(items))
         except _MonidRefused as error:
             failures[name] = f"r/{name}: {error}"
             return
-        except (httpx.HTTPError, RuntimeError, ValueError) as error:
-            failures[name] = f"r/{name}: {error}"
+        except asyncio.TimeoutError:
+            failures[name] = f"r/{name}: timed out"
             retry.append(name)
             return
+        # Any other shape of bad reply fails this subreddit only.
+        except Exception as error:
+            failures[name] = f"r/{name}: {str(error) or type(error).__name__}"
+            retry.append(name)
+            return
+        if not items:
+            print(f"@reddit-pulse source: r/{name} had no post in the past day", flush=True)
         returned += len(items)
         failures.pop(name, None)
         read.add(name)
@@ -373,15 +392,15 @@ async def fetch_reddit_candidates(
     for failure in failures:
         logging.warning("reddit_source fetch failed: %s", failure)
 
-    # Over half the subreddits failing (an exhausted allowance, a changed
-    # markup, a source losing its reach) is not a quiet day: the run ends as a
+    # Over half the subreddits failing (an exhausted allowance, changed
+    # fields, a source losing its reach) is not a quiet day: the run ends as a
     # failure so the refresh alert fires, after the posts that were read go out.
     source_alerts.clear()
     failed = len(SUBREDDITS) - len(read)
     if failed * 2 > len(SUBREDDITS):
         alert = (
             f"Reddit source down: {failed} of {len(SUBREDDITS)} subreddit fetches "
-            f"failed; last error: {failures[-1] if failures else 'Monid returned no page'}"
+            f"failed; last error: {failures[-1] if failures else 'Monid returned no posts'}"
         )
         if not read:
             raise RuntimeError(alert)
@@ -433,11 +452,24 @@ async def fetch_reddit_candidates(
             "age_hours": c["age_hours"],
         }
         last_days = await _last_posted_days(db, c["url"])
-        if should_publish_heat("reddit", heat_result, item, last_days):
+        # The list is already the day's top posts, so the outperform rule would
+        # keep little beyond each subreddit's leader.
+        if last_days >= COOLDOWN_DAYS and (
+            _meets_digest_bar(c)
+            or should_publish_heat("reddit", heat_result, item, last_days)
+        ):
             gated.append(c)
 
-    # Sort by heat_score (highest first), with upvotes_delta as a tiebreaker.
-    gated.sort(key=lambda c: (c["heat_score"], c.get("upvotes_delta", 0)), reverse=True)
+    # Threads the digest can use come first, then heat, then the upvote delta.
+    gated.sort(
+        key=lambda c: (
+            _meets_digest_bar(c) and len(c["body_text"]) >= REDDIT_MIN_BODY_CHARS,
+            _meets_digest_bar(c),
+            c["heat_score"],
+            c.get("upvotes_delta", 0),
+        ),
+        reverse=True,
+    )
     print(
         f"@reddit-pulse source: candidates_returned={len(unique)} "
         f"gate_passed={len(gated)}",

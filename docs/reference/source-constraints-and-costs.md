@@ -50,7 +50,7 @@ most of the 50-call hourly allowance.
 - Bound discovery result counts before calling the model.
 - Use MongoDB reads only for the weekly digest input.
 - Keep agent runs operator-triggered until source quality and cost are measured.
-- Treat LLM, Monid/TinyFish, Atlas, Port, GitHub Actions, and Vercel prices as live
+- Treat LLM, Monid, Atlas, Port, GitHub Actions, and Vercel prices as live
   external facts; refresh them before recording exact numbers.
 - A source failure must fail the run instead of silently publishing empty or
   synthetic evidence.

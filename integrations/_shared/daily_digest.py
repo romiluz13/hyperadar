@@ -64,6 +64,11 @@ from _shared.engagement import (  # noqa: E402
     repo_slug,
 )
 from _shared.grove import grove_headers, reasoning_params  # noqa: E402
+from _shared.heat import (  # noqa: E402
+    REDDIT_MIN_BODY_CHARS,
+    REDDIT_MIN_COMMENTS,
+    REDDIT_MIN_UPVOTES,
+)
 from _shared.html_text import PLAIN_TEXT_MAX_CHARS, plain_text  # noqa: E402
 from _shared.hype_score import hype_score  # noqa: E402
 from _shared.item_text import (  # noqa: E402
@@ -107,9 +112,6 @@ DAILY_DIGEST_REENTRY_DAYS = 7
 _SLOT_CAPACITY = {"gem": 2, "reddit": 2, "hn": 1, "video": 1}
 _OTHER_SLOTS = tuple(_SLOT_CAPACITY)
 GEM_AGENT_HANDLE = "@hidden-gems"
-REDDIT_MIN_UPVOTES = 300
-REDDIT_MIN_COMMENTS = 30
-REDDIT_MIN_BODY_CHARS = 200
 HN_MIN_POINTS = 100
 HN_MIN_STORY_CHARS = 200
 VIDEO_MIN_VIEWS = 20_000

@@ -597,7 +597,7 @@ async def test_engagement_velocity_is_computed_and_sorted():
     source = load_source()
     page = [
         reddit_post("a", score=100, comments=50, created=fresh(1)),
-        reddit_post("b", score=500, comments=50, created=fresh(2)),
+        reddit_post("b", score=250, comments=50, created=fresh(2)),
     ]
 
     candidates = await source.fetch_reddit_candidates(
@@ -912,3 +912,67 @@ async def test_written_thread_project_carries_the_body_and_link(monkeypatch):
 
     assert written["project"]["bodyText"] == "Long self text"
     assert written["project"]["contentHref"] == "https://github.com/acme/tool"
+
+
+def _leader_and_followers():
+    """A busy day: one huge thread and several that are big but far behind it."""
+    leader = reddit_post("leader", score=3000, comments=500, created=fresh(10), body="x" * 300)
+    followers = [
+        reddit_post(f"f{i}", score=900 - i * 100, comments=100, created=fresh(10), body="x" * 300)
+        for i in range(4)
+    ]
+    return [leader, *followers]
+
+
+@pytest.mark.asyncio
+async def test_posts_at_the_digest_bar_are_published_without_leading_their_subreddit():
+    """The list is already the day's top posts: 3x their median would keep one."""
+    source = load_source()
+
+    candidates = await source.fetch_reddit_candidates(
+        max_results=50,
+        db=FakeDb(),
+        client=monid_client(lambda n: _leader_and_followers() if n == "LocalLLaMA" else []),
+    )
+
+    assert {c["url"].rsplit("/", 1)[1] for c in candidates} == {
+        "leader", "f0", "f1", "f2", "f3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_posts_the_digest_can_use_are_kept_first():
+    """A link or image post has no text, so the digest cannot use it."""
+    source = load_source()
+    page = [
+        reddit_post("picture", score=9000, comments=900, created=fresh()),
+        reddit_post("writeup", score=400, comments=40, created=fresh(20), body="x" * 300),
+    ]
+
+    candidates = await source.fetch_reddit_candidates(
+        max_results=1,
+        db=FakeDb(),
+        client=monid_client(lambda n: page if n == "LocalLLaMA" else []),
+    )
+
+    assert [c["url"].rsplit("/", 1)[1] for c in candidates] == ["writeup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", [["not", "a", "dict"], {"posts": [{**reddit_post("t"), "text": 5}]}])
+async def test_one_malformed_reply_does_not_lose_the_other_subreddits(output):
+    source = load_source()
+
+    def run_status(request):
+        if asked(request) != "LLMDevs":
+            return completed([reddit_post("ok", score=200, comments=20, created=fresh())])
+        return httpx.Response(
+            200, json={"runId": "r", "status": "COMPLETED", "output": output}
+        )
+
+    _posts, failures, read = await source._fetch_all_subreddits(
+        monid_client(None, run_status=run_status)
+    )
+
+    assert len(read) == len(source.SUBREDDITS) - 1
+    assert len(failures) == 1 and failures[0].startswith("r/LLMDevs: ")

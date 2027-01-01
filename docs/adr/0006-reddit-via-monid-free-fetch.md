@@ -1,4 +1,4 @@
-# ADR 0006: Reddit is read through Monid's free TinyFish fetch
+# ADR 0006: Reddit is read for free through Monid
 
 **Date:** 2026-11-10
 **Status:** Accepted. Replaces the Bright Data `bdata pipelines reddit_posts`
@@ -105,9 +105,9 @@ Nine scheduled runs after this ADR (2026-11-10 to 11-18) showed three things
 
 ## Amendment 2027-01-01: Monid's free Reddit endpoint replaces the fetch
 
-Reddit answered 403 to the rising-feed address for 17 to 19 of the 19 feeds, and
-retries up to three minutes apart did not help, so no Reddit post reached the
-feed. The HTML pages `/r/<sub>/rising/` and `/r/<sub>/top/` still loaded through
+Reddit answered 403 to the rising-feed address for 11 to 19 of the 19 feeds
+(production runs and a lab probe), and retries up to three minutes apart did not
+help. The HTML pages `/r/<sub>/rising/` and `/r/<sub>/top/` still loaded through
 the fetch, but for five of the large subreddits they carried no posts and for
 most others about three, without post text.
 
@@ -123,4 +123,12 @@ on 2027-01-01 read 19 of 19 subreddits and 167 posts at $0.
   Monid's other free social tools. A run makes 19 calls, at most 38.
 - A 404 `not_found` means the subreddit had no post in the past day. A run in
   which every subreddit comes back empty counts as a broken source.
+- A thread at the daily digest's bar (300 upvotes, 30 comments) is published
+  without the 3x-outperform rule: against a list of the day's top posts that
+  rule keeps little beyond each subreddit's leader. Threads with text come first.
+- Each call is bounded at 60 s, so two passes over 19 feeds take at most 8
+  minutes of the runner's 20.
+- Without the link, an image post with enough text can now pass the digest's
+  no-media rule (ADR 0008), a thread about a repo already listed is not matched
+  to it (ADR 0009), and ADR 0010's article-link path cannot apply to Reddit.
 - The TinyFish feed parser is gone.
