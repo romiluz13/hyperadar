@@ -35,7 +35,7 @@
       Delete them to return to Grove.
       The value judge (ADR 0010) uses the same three settings; no key of its own.
 - [ ] Configure the agent-specific GitHub Actions secrets: `MONID_API_KEY`
-      (reddit-pulse; free TinyFish fetch, see ADR 0006), `YOUTUBE_API_KEY` (youtube-trends — a Google API key for
+      (reddit-pulse; free Reddit endpoint, see ADR 0006), `YOUTUBE_API_KEY` (youtube-trends — a Google API key for
       the YouTube Data API v3; without it the YouTube agent cannot fetch
       candidates and silently posts nothing), `ROMBOT_COMMUNITY_ASK_TOKEN`
       (community-radar), and `VOYAGE_API_KEY` (embeddings). The

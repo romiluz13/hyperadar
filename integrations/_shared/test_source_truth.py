@@ -470,27 +470,29 @@ async def test_reddit_candidate_returns_structured_upvote_data(monkeypatch):
 
     source = load_source("reddit_pulse/reddit_source.py", "reddit_truth_source")
     monkeypatch.setenv("MONID_API_KEY", "monid_test_key")
-    # The canonical thread URL is rebuilt from the permalink's subreddit and
-    # post id (no slug, no trailing slash), matching every earlier post.
+    # The canonical thread URL drops the slug, matching every earlier post.
     canonical_url = "https://www.reddit.com/r/LocalLLaMA/comments/abc123"
     created = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime(
-        "%Y-%m-%dT%H:%M:%S.%f+0000"
+        "%Y-%m-%dT%H:%M:%S.000Z"
     )
-    feed = (
-        '<shreddit-post id="t3_abc123" permalink="/r/LocalLLaMA/comments/abc123/a_title/" '
-        'post-title="A complete Reddit title | with a separator" score="342" '
-        f'comment-count="89" subreddit-name="LocalLLaMA" created-timestamp="{created}">'
-        "</shreddit-post>"
-    )
+    post = {
+        "id": "abc123",
+        "url": f"{canonical_url}/a_title/",
+        "title": "A complete Reddit title | with a separator",
+        "subreddit": "LocalLLaMA",
+        "text": None,
+        "likes": 342,
+        "comments": 89,
+        "postedAt": created,
+    }
 
-    def handler(request):
-        urls = json.loads(request.content)["input"]["urls"]
+    def handler(_request):
         return httpx.Response(
             200,
             json={
                 "status": "COMPLETED",
                 "providerResponse": {"httpStatus": 200},
-                "output": {"results": [{"url": u, "text": feed} for u in urls], "errors": []},
+                "output": {"posts": [post]},
             },
         )
 

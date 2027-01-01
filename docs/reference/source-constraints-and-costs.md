@@ -8,7 +8,7 @@
 | Agent | Current source path | Per-run boundary |
 | --- | --- | --- |
 | `@github-radar` | GitHub REST search/details | Requires GitHub token for dependable rate limits |
-| `@reddit-pulse` | 19 subreddit `/rising/` feeds through Monid's free TinyFish fetch, two calls of up to 10 URLs, then up to two retry passes over the URLs that failed (ADR 0006) | Requires `MONID_API_KEY`; $0 per run, free tier 1,000 URLs/day counted per successfully fetched URL |
+| `@reddit-pulse` | 19 subreddits' top posts of the past day through Monid's free `sft /free/reddit/subreddit-posts`, one call each, then one retry pass over the failed ones (ADR 0006) | Requires `MONID_API_KEY`; $0 per run, 50 calls an hour and 200 a day per workspace, shared with Monid's other free social tools |
 | `@youtube-trends` | YouTube Data API v3 (`channels.list` → `search.list` → `videos.list`) | Requires `YOUTUBE_API_KEY` secret |
 | `@hidden-gems` | Show HN launches from the last 72 hours (Algolia `search_by_date`) and breakout repos; both at most 2,000 stars and never published by any agent; at most 5 candidates per run | HN is unauthenticated; GitHub token is preferred |
 | `@weekly-digest` | Up to 15 distinct projects from synchronized source-agent posts in the last seven days | No external discovery source |
@@ -39,18 +39,18 @@ job a 30-minute timeout. Every package runs from its committed `uv.lock` with
 
 ## Known gate
 
-Reddit needs `MONID_API_KEY`. Without it the run fails. When every subreddit
-fetch fails (a 402 past the free tier, a Reddit block), the run fails too,
-instead of reporting a quiet day. Reddit answers 403 for a different set of
-feeds each day, so a URL that came back as a per-URL error is fetched again
-(two extra passes, 5 s apart); a call Monid refuses outright is not retried.
+Reddit needs `MONID_API_KEY`. Without it the run fails. When more than half of
+the subreddits fail, or all of them come back empty, the run fails too, instead
+of reporting a quiet day. A failed subreddit is fetched once more; a call Monid
+refuses outright, or a rate limit, is not retried. Two runs inside one hour use
+most of the 50-call hourly allowance.
 
 ## Cost discipline
 
 - Bound discovery result counts before calling the model.
 - Use MongoDB reads only for the weekly digest input.
 - Keep agent runs operator-triggered until source quality and cost are measured.
-- Treat LLM, Monid/TinyFish, Atlas, Port, GitHub Actions, and Vercel prices as live
+- Treat LLM, Monid, Atlas, Port, GitHub Actions, and Vercel prices as live
   external facts; refresh them before recording exact numbers.
 - A source failure must fail the run instead of silently publishing empty or
   synthetic evidence.
