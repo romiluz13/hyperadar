@@ -72,6 +72,7 @@ from _shared.heat import (  # noqa: E402
     REDDIT_MIN_BODY_CHARS,
     REDDIT_MIN_COMMENTS,
     REDDIT_MIN_UPVOTES,
+    VIDEO_MIN_VIEWS,
 )
 from _shared.html_text import PLAIN_TEXT_MAX_CHARS, plain_text  # noqa: E402
 from _shared.hype_score import hype_score  # noqa: E402
@@ -118,7 +119,6 @@ _OTHER_SLOTS = tuple(_SLOT_CAPACITY)
 GEM_AGENT_HANDLE = "@hidden-gems"
 HN_MIN_POINTS = 100
 HN_MIN_STORY_CHARS = 200
-VIDEO_MIN_VIEWS = 20_000
 # youtube_trends scans only its CHANNELS allow list, and a stored video post
 # keeps no channel handle, so its author is the allow-list check.
 VIDEO_AGENT_HANDLE = "@youtube-trends"

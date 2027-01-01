@@ -490,3 +490,97 @@ async def test_fetch_youtube_skips_recently_published(db):
     assert video_url not in urls
     # Cleanup
     db.posts.delete_many({"project.url": video_url})
+
+
+async def test_a_breakout_behind_more_viewed_flat_videos_still_passes(db):
+    """The result cap applies after the gate, not to raw view counts."""
+    now = datetime.now(timezone.utc)
+    # channel handle -> (subscribers, its recent videos)
+    channels = {
+        "@big": (
+            "1000000",
+            {
+                "old1": (now - timedelta(days=13), "900000"),
+                "old2": (now - timedelta(days=13), "800000"),
+            },
+        ),
+        "@small": ("10000", {"breakout": (now - timedelta(days=2), "50000")}),
+    }
+    published = {
+        video_id: video
+        for _, videos in channels.values()
+        for video_id, video in videos.items()
+    }
+
+    async def fake_api_get(path, params):
+        if path == "/channels":
+            handle = params["forHandle"]
+            subscribers = channels[handle][0]
+            return {
+                "items": [
+                    {"id": handle, "statistics": {"subscriberCount": subscribers}}
+                ]
+            }
+        if path == "/search":
+            # A busy channel has more uploads in the window than the post cap.
+            assert params["maxResults"] == "50"
+            return {
+                "items": [
+                    {
+                        "id": {"kind": "youtube#video", "videoId": video_id},
+                        "snippet": {
+                            "title": video_id,
+                            "publishedAt": at.isoformat(),
+                            "channelTitle": params["channelId"],
+                        },
+                    }
+                    for video_id, (at, _) in channels[params["channelId"]][1].items()
+                ]
+            }
+        return {
+            "items": [
+                {
+                    "id": video_id,
+                    "snippet": {"publishedAt": at.isoformat()},
+                    "statistics": {"viewCount": views, "likeCount": "5000"},
+                }
+                for video_id, (at, views) in published.items()
+            ]
+        }
+
+    with (
+        patch(
+            "source.CHANNELS",
+            [
+                "https://www.youtube.com/@big/videos",
+                "https://www.youtube.com/@small/videos",
+            ],
+        ),
+        patch("source._youtube_api_get", new=fake_api_get),
+    ):
+        result = await fetch_youtube_candidates_with_velocity(max_results=2)
+
+    assert [c["title"] for c in result] == ["breakout"]
+
+
+async def test_a_video_below_the_digest_view_bar_is_not_posted_yet(db):
+    """Posting it early would start the cooldown before the digest can take it."""
+    now = datetime.now(timezone.utc)
+    candidate = {
+        "url": "https://www.youtube.com/watch?v=early",
+        "title": "Early Breakout",
+        "channel": "Small",
+        "viewCount": 19_000,
+        "like_count": 1_900,
+        "uploadDate": (now - timedelta(days=1)).strftime("%Y%m%d"),
+        "channel_subscribers": 1000,
+    }
+
+    with patch(
+        "source.fetch_youtube_candidates",
+        new_callable=AsyncMock,
+        return_value=[candidate],
+    ):
+        result = await fetch_youtube_candidates_with_velocity(max_results=10)
+
+    assert result == []

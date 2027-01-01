@@ -1,7 +1,7 @@
 # ADR 0004: YouTube Data API v3 replaces yt-dlp for the @youtube-trends source
 
 **Date:** 2026-07-29
-**Status:** Accepted
+**Status:** Accepted. Amended 2027-01-01 (quota, view bar).
 
 ## Context
 
@@ -30,8 +30,7 @@ REST calls):
    discover recent uploads per channel.
 3. **Batched `videos.list` (`part=snippet,statistics`, 50 IDs/call)** — fetch
    view/like counts + publish dates.
-4. **`YOUTUBE_API_KEY`** GHA secret (free tier, 10k units/day quota; ~2.3k
-   used for 23 channels).
+4. **`YOUTUBE_API_KEY`** GHA secret (free tier; see the quota note below).
 5. **Error handling:** 401/403 auth errors raise a global `RuntimeError` (a
    bad/expired key is not a per-channel soft-fail); non-auth errors log the
    HTTP status only (not the exception, which would leak the key via
@@ -73,9 +72,20 @@ analysis.
   (not a bearer token); it must not be logged (httpx embeds it in error
   messages, so the source logs HTTP status only, never the exception).
 
-- **Quota budget: ~2,325 of 10,000 daily units** — 23 channels.list (23u) +
-  23 search.list (2,300u) + ~4 batched videos.list (4u). Well under the free
-  tier; room to add channels without exceeding quota.
+- **Quota per run (checked 2027-01-01)** — `search.list` has its own bucket of
+  100 calls a day at 1 per call, apart from the 10,000 units shared by the other
+  methods ([quota costs](https://developers.google.com/youtube/v3/determine_quota_cost)).
+  A run with 22 channels makes 22 `search.list` calls, 22 `channels.list` calls
+  and one `videos.list` call per 50 videos (the
+  [API limit](https://developers.google.com/youtube/v3/docs/videos/list)).
+  The search bucket is the tight one: four full runs a day fit, a fifth does not.
+
+- **View bar (2027-01-01)** — a video is posted only once it reaches the daily
+  digest's 20,000 views. Each search asks for 50 uploads, the
+  [API maximum](https://www.googleapis.com/discovery/v1/apis/youtube/v3/rest),
+  and the 20-post cap applies after the heat gate. A video past the bar that
+  outperforms a high-confidence channel baseline 3x needs no heat score, which
+  has decayed by the time a large channel's video gets there.
 
 - **`commentCount` is fetched but not surfaced** — the API returns it in the
   `statistics` part, but the candidate dict omits it (matching the old yt-dlp
