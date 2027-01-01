@@ -1048,8 +1048,8 @@ async def _what_sources(
     own text is summarised from it. A Reddit thread that links a GitHub repo
     also carries that repo's sources, so without enough text, or when Grove's
     summary is rejected, it takes that repo's `what`. Any other Reddit thread is
-    summarised from its headline and what text it has, and its headline stands in
-    when that summary is rejected. A video's stored description is a byline, so
+    summarised from its headline and what text it has; with no article link
+    either, its headline stands in when that summary is rejected. A video's stored description is a byline, so
     videos carry no `what`.
     """
     post = candidate["post"]
@@ -1072,11 +1072,11 @@ async def _what_sources(
         return {**(linked or {}), "title": project.get("title", ""), "text": text}
     if linked is None and _other_slot(post) == "reddit":
         title = project.get("title", "")
+        article = _links_an_article(post)
         return {
             "title": title,
-            "about": title,
+            **({"link": link} if article else {"about": title}),
             **({"text": text} if text else {}),
-            **({"link": link} if _links_an_article(post) else {}),
         }
     return linked
 
