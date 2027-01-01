@@ -126,7 +126,7 @@ on 2027-01-01 read 19 of 19 subreddits and 167 posts at $0.
   which every subreddit comes back empty counts as a broken source.
 - A thread at the daily digest's bar (300 upvotes, 30 comments) is published
   without the 3x-outperform rule: against a list of the day's top posts that
-  rule keeps little beyond each subreddit's leader. Threads with text come first.
+  rule keeps little beyond each subreddit's leader. Text does not order them: the digest can take a thread with none (ADR 0010).
 - Each call is bounded at 60 s, so two passes over 19 feeds take at most 8
   minutes of the runner's 20.
 - Without the link, an image post with enough text can now pass the digest's

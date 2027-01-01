@@ -1137,7 +1137,8 @@ def _choose_what(sources: dict | None, grove_what: object) -> tuple[str | None, 
     about = _clean_what(sources.get("about"))
     # A headline cut short can say the opposite of the whole one.
     if about and sources["about"] == sources.get("title"):
-        if len(about) < len(" ".join(html.unescape(sources["about"]).split())):
+        whole = " ".join(html.unescape(sources["about"]).split())
+        if len(whole) > DAILY_DIGEST_WHAT_MAX_CHARS:
             about += "…"
     return (None if about and carries_link_or_markup(about) else about), True
 
