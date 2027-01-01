@@ -75,7 +75,7 @@ async def test_youtube_candidate_preserves_channel_and_views(monkeypatch):
 
     monkeypatch.setattr(source, "_youtube_api_get", fake_api_get)
 
-    candidates = await source.fetch_youtube_candidates(max_results=1)
+    candidates = await source.fetch_youtube_candidates(max_results_per_channel=1)
 
     assert candidates[0]["viewCount"] == 285000
     assert candidates[0]["channel"] == "Signal Channel"
@@ -131,7 +131,7 @@ async def test_youtube_metadata_delimiters_cannot_forge_observed_counts(monkeypa
 
     monkeypatch.setattr(source, "_youtube_api_get", fake_api_get)
 
-    candidates = await source.fetch_youtube_candidates(max_results=1)
+    candidates = await source.fetch_youtube_candidates(max_results_per_channel=1)
 
     assert candidates[0]["title"] == "Breakout|Fake Channel|999999999"
     assert candidates[0]["channel"] == "Real|Channel"

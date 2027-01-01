@@ -85,7 +85,7 @@ async def test_fetch_youtube_candidates_returns_api_data_with_correct_shape():
         patch("source.CHANNELS", [channel_input_url]),
         patch("source._youtube_api_get", new=fake_api_get),
     ):
-        candidates = await fetch_youtube_candidates(max_results=5)
+        candidates = await fetch_youtube_candidates(max_results_per_channel=5)
 
     assert len(candidates) == 1
     c = candidates[0]
@@ -123,7 +123,7 @@ async def test_fetch_youtube_candidates_skips_zero_view_videos():
         patch("source.CHANNELS", ["https://www.youtube.com/@testchannel/videos"]),
         patch("source._youtube_api_get", new=fake_api_get),
     ):
-        candidates = await fetch_youtube_candidates(max_results=5)
+        candidates = await fetch_youtube_candidates(max_results_per_channel=5)
 
     assert candidates == []
 
@@ -155,7 +155,7 @@ async def test_auth_error_raises_not_silently_swallowed():
         patch("source._youtube_api_get", new=fake_api_get),
     ):
         with pytest.raises(RuntimeError, match="auth") as excinfo:
-            await fetch_youtube_candidates(max_results=5)
+            await fetch_youtube_candidates(max_results_per_channel=5)
 
     # The chained cause must be suppressed so a formatted traceback can't leak
     # the key (httpx embeds ?key=... in the cause's message).
@@ -196,7 +196,7 @@ async def test_error_log_excludes_api_key(caplog):
         caplog.at_level(logging.WARNING),
         pytest.raises(RuntimeError, match="YouTube source down") as excinfo,
     ):
-        await fetch_youtube_candidates(max_results=5)
+        await fetch_youtube_candidates(max_results_per_channel=5)
 
     # The only channel failed, so the source is down; neither the log nor the
     # raised message may carry the key.
@@ -227,7 +227,7 @@ async def test_videos_list_error_soft_fails():
         patch("source.CHANNELS", ["https://www.youtube.com/@testchannel/videos"]),
         patch("source._youtube_api_get", new=fake_api_get),
     ):
-        result = await fetch_youtube_candidates(max_results=5)
+        result = await fetch_youtube_candidates(max_results_per_channel=5)
 
     assert result == []  # soft-fail, no crash
 
@@ -245,7 +245,7 @@ async def test_missing_api_key_raises_not_soft_fails(monkeypatch):
     # missing key, and fetch_youtube_candidates must surface that, not swallow it.
     with patch("source.CHANNELS", ["https://www.youtube.com/@testchannel/videos"]):
         with pytest.raises(RuntimeError, match="YOUTUBE_API_KEY"):
-            await fetch_youtube_candidates(max_results=5)
+            await fetch_youtube_candidates(max_results_per_channel=5)
 
 
 def _failing_channel_api(failing_handle: str):
@@ -279,7 +279,7 @@ async def test_every_channel_failing_raises_instead_of_a_quiet_day():
         patch("source._youtube_api_get", new=_failing_channel_api("@down")),
         pytest.raises(RuntimeError, match="YouTube source down: all 2 channel fetches failed"),
     ):
-        await fetch_youtube_candidates(max_results=5)
+        await fetch_youtube_candidates(max_results_per_channel=5)
 
 
 @pytest.mark.asyncio
@@ -291,6 +291,6 @@ async def test_some_channels_failing_still_returns_the_rest():
         ),
         patch("source._youtube_api_get", new=_failing_channel_api("@down")),
     ):
-        result = await fetch_youtube_candidates(max_results=5)
+        result = await fetch_youtube_candidates(max_results_per_channel=5)
 
     assert [c["url"] for c in result] == ["https://www.youtube.com/watch?v=vid1"]

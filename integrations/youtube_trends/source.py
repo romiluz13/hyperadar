@@ -13,8 +13,8 @@ video from a 100K-subscriber channel.
 The YouTube Data API v3 (channels.list -> search.list -> videos.list) is used
 instead of yt-dlp because YouTube's anti-bot returns 0 results on datacenter
 IPs (the GHA runner). The API is a REST endpoint, so it works from any IP and
-needs only a YOUTUBE_API_KEY (free, 10k units/day quota, ~2.3k used for 23
-channels).
+needs only a YOUTUBE_API_KEY (free tier). Each channel costs one search.list
+call, and that method has its own limit of 100 calls a day.
 """
 
 import asyncio
@@ -30,15 +30,15 @@ from _shared.heat import compute_heat_score, should_publish_heat
 
 # Curated AI-dev channel allowlist (verified handles from research).
 CHANNELS = [
-    "https://www.youtube.com/@ChaseAI/videos",
-    "https://www.youtube.com/@AIEngineer/videos",
-    "https://www.youtube.com/@MatthewBerman/videos",
+    "https://www.youtube.com/@Chase-H-AI/videos",
+    "https://www.youtube.com/@aiDotEngineer/videos",
+    "https://www.youtube.com/@matthew_berman/videos",
     "https://www.youtube.com/@IndyDevDan/videos",
-    "https://www.youtube.com/@ShawTalebi/videos",
+    "https://www.youtube.com/@ShawhinTalebi/videos",
     "https://www.youtube.com/@HaykSimonyan/videos",
-    "https://www.youtube.com/@MattPocock/videos",
+    "https://www.youtube.com/@mattpocockuk/videos",
     "https://www.youtube.com/@DevOpsRoundup/videos",
-    "https://www.youtube.com/@PeterYang/videos",
+    "https://www.youtube.com/@PeterYangYT/videos",
     "https://www.youtube.com/@AlbertOlgaard/videos",
     "https://www.youtube.com/@AICodeKing/videos",
     "https://www.youtube.com/@freeCodeCamp/videos",
@@ -51,8 +51,7 @@ CHANNELS = [
     "https://www.youtube.com/@LexFridman/videos",
     "https://www.youtube.com/@TwoMinutePapers/videos",
     "https://www.youtube.com/@WesRoth/videos",
-    "https://www.youtube.com/@MattWolfe/videos",
-    "https://www.youtube.com/@AILuke/videos",
+    "https://www.youtube.com/@mreflow/videos",
 ]
 YOUTUBE_FETCH_CONCURRENCY = 8
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
@@ -174,12 +173,14 @@ async def _fetch_one_channel_via_api(channel_url: str, max_results: int) -> list
         ) from None
 
 
-async def fetch_youtube_candidates(max_results: int = 8) -> list[dict]:
+async def fetch_youtube_candidates(max_results_per_channel: int = 8) -> list[dict]:
     """Discover recent AI-dev videos from a curated channel allowlist.
 
     Uses the YouTube Data API v3 (channels.list -> search.list -> videos.list)
     to scan each channel for recent uploads (last YOUTUBE_LOOKBACK_DAYS days),
     preserving channel identity, view counts, and channel subscriber count.
+    Returns every one, most viewed first: a cap here would drop small breakouts
+    before the heat gate sees them.
     """
     # Global prerequisite: the YouTube Data API v3 needs a key. A missing key
     # is a global failure (not per-channel), so raise immediately rather than
@@ -193,7 +194,7 @@ async def fetch_youtube_candidates(max_results: int = 8) -> list[dict]:
 
     async def _bounded(channel_url: str) -> list[dict]:
         async with sem:
-            return await _fetch_one_channel_via_api(channel_url, max_results)
+            return await _fetch_one_channel_via_api(channel_url, max_results_per_channel)
 
     tasks = [asyncio.ensure_future(_bounded(url)) for url in CHANNELS]
     raw: list[dict] = []
@@ -281,7 +282,7 @@ async def fetch_youtube_candidates(max_results: int = 8) -> list[dict]:
             seen.add(c["url"])
             unique.append(c)
     unique.sort(key=lambda x: x.get("viewCount", 0), reverse=True)
-    return unique[:max_results]
+    return unique
 
 
 async def fetch_youtube_candidates_with_velocity(
@@ -307,7 +308,7 @@ async def fetch_youtube_candidates_with_velocity(
         save_view_snapshot,
     )
 
-    candidates = await fetch_youtube_candidates(max_results=max_results)
+    candidates = await fetch_youtube_candidates(max_results_per_channel=max_results)
     if not candidates:
         return []
 
