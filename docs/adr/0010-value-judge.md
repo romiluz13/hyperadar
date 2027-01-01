@@ -39,3 +39,12 @@ The judge judged 0 items on every production run from 12-23: the Google account 
 - On the 40 candidates of 12-22, DeepSeek agreed with the stored Gemini answers on send or skip for 37 of 40 and 38 of 40 in two runs, and on relevance for 38 of 40.
 - Public project text now goes to OpenScale and DeepSeek instead of Google.
 - There is no separate off switch. The word rules still take over when the judge fails.
+
+## Amendment 2027-01-01: judged threads with no text of their own
+
+The Reddit endpoint returns no outbound link, and many of the biggest news threads have no body, so the content rule dropped them however the judge scored them.
+
+- A Reddit thread with neither 200 characters of its own text nor a GitHub link may now take a slot when the judge finds it worth sending. Without the judge it still does not. The engagement floors and the 30-day memory are unchanged.
+- The judge and Grove see its headline and whatever short text it has. When Grove's sentence fails the grounding check, the headline stands in as the `what`, except for a thread that links an article, which behaves as before. A headline cut to length ends in an ellipsis, and one that reads as a link or markup (a name like `Z.ai`) stands in for nothing.
+- The headline is a Reddit user's claim, and nothing checks it against a source.
+- With no link, an image or video post can no longer be told apart from a text post; the judge alone keeps memes out.
