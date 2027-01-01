@@ -7,7 +7,7 @@ channel identity and view counts. View velocity is computed from daily view
 snapshots stored in MongoDB (see view_velocity.py).
 
 Channel-relative velocity normalizes by channel subscriber count so a
-5K-view video from a 1K-subscriber channel scores higher than a 5K-view
+50K-view video from a 1K-subscriber channel scores higher than a 50K-view
 video from a 100K-subscriber channel.
 
 The YouTube Data API v3 (channels.list -> search.list -> videos.list) is used

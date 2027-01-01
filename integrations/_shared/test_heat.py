@@ -548,7 +548,7 @@ def test_gate_rejects_reddit_below_noise_floor_comments():
 
 
 def test_gate_rejects_youtube_below_noise_floor_views():
-    """A youtube video with <100 views is rejected."""
+    """A youtube video below the digest's view bar is rejected."""
     assert not should_publish_heat(
         "youtube", _heat(80), _yt_item(50, 24.0, 1000), last_published_days=30
     )
@@ -690,3 +690,25 @@ def test_derive_heat_threshold_single_score_returns_default():
     """One score is not a distribution → the default threshold."""
     threshold = derive_heat_threshold([55])
     assert threshold == _HEAT_THRESHOLD_INITIAL
+
+
+def _youtube_gate(views: int, heat: int, ratio: float, confidence: str) -> bool:
+    return should_publish_heat(
+        "youtube",
+        {
+            "heat_score": heat,
+            "outperform_ratio": ratio,
+            "baseline_confidence": confidence,
+        },
+        {"view_count": views, "age_hours": 99.0},
+        last_published_days=999,
+    )
+
+
+def test_youtube_proven_breakout_past_the_view_bar_needs_no_heat():
+    """Heat decays while a big channel's video climbs to the digest's bar."""
+    assert _youtube_gate(20_000, heat=39, ratio=3.1, confidence="high")
+    assert not _youtube_gate(19_999, heat=39, ratio=3.1, confidence="high")
+    assert not _youtube_gate(20_000, heat=39, ratio=2.9, confidence="high")
+    # With no proven baseline, heat is still the only sign of a breakout.
+    assert not _youtube_gate(20_000, heat=39, ratio=0.0, confidence="low")

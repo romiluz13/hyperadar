@@ -1,7 +1,7 @@
 # YouTube video slot
 
 Outcome: the channel list points at the right channels, and the publish gate sees every recent video, so the digest's video slot can fill.
-Status: implemented and reviewed; live API run pending.
+Status: implemented; review findings fixed; live API run pending.
 
 ## Documentation basis (read 2027-01-01)
 

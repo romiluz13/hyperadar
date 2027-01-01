@@ -84,7 +84,8 @@ def should_publish_heat(
     - past the source cooldown (7d reddit, 14d youtube — the latter fixes the
       re-post-every-run bug)
     - heat_score >= threshold (stub 40, to be calibrated from the post-gate
-      score distribution)
+      score distribution), except a youtube video that already outperforms a
+      high-confidence baseline
     - past the source noise floor (reddit: >=20 upvotes and >=1 comment;
       youtube: the digest's view bar and age >=1h)
     - when the baseline confidence is high, a genuine breakout (>=3.0x the
@@ -102,7 +103,14 @@ def should_publish_heat(
 
     if last_published_days < cooldown:
         return False
-    if heat_result["heat_score"] < threshold:
+    # A big channel's video loses heat while it climbs to the view bar, so a
+    # proven breakout must not also need heat, or it never posts.
+    proven_video = (
+        source_type == "youtube"
+        and heat_result["baseline_confidence"] == "high"
+        and heat_result["outperform_ratio"] >= _OUTFORM_FLOOR
+    )
+    if heat_result["heat_score"] < threshold and not proven_video:
         return False
     if not _passes_noise_floor(source_type, item):
         return False
@@ -239,7 +247,7 @@ def _youtube_heat(item: dict, baseline: list[dict], prior_posts: int) -> dict:
         subs = _YOUTUBE_DEFAULT_SUBSCRIBERS
     like_count = item.get("like_count")
 
-    # No engagement at all → no heat. The >=100-view noise floor is the publish
+    # No engagement at all → no heat. The view bar is the publish
     # gate's job; zero views is a hard "no signal" floor at the scorer level.
     if view_count <= 0:
         return _zero_result()
